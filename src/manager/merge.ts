@@ -312,7 +312,26 @@ export async function mergeHeads(
     if (stamp > 0) lwwPaths.push(path);
   }
 
-  // Build the merged manifest: canonical path order, one layer per file.
+  // A newer descendant can survive a deletion that won for its unchanged
+  // parent. Retain explicit ancestor metadata from the surviving tree so the
+  // view does not synthesize a more permissive directory around that child.
+  const ancestors = new Set<string>();
+  for (const path of winners.keys()) {
+    for (let end = path.lastIndexOf('/'); end > 0; end = path.lastIndexOf('/', end - 1)) {
+      const parent = path.slice(0, end);
+      if (ancestors.has(parent)) break;
+      ancestors.add(parent);
+    }
+  }
+  for (const path of ancestors) {
+    if (winners.has(path)) continue;
+    const reg = viewA.entries.get(path) ?? viewB.entries.get(path);
+    if (reg?.entry.type === 'dir') {
+      winners.set(path, { reg, mtimeMs: reg.mtimeMs, actor: reg.actor, mode: reg.entry.mode });
+    }
+  }
+
+  // Build the merged manifest: canonical path order, one layer per entry.
   const layers: ImageManifest['layers'] = [];
   const diffIds: string[] = [];
   const putIfAbsent = async (bytes: Uint8Array, digest: Digest) => {

@@ -10,7 +10,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sha256, type Digest } from '../oci/digest.js';
 import { gunzip, isGzip } from '../oci/gzip.js';
-import { indexTar } from '../oci/tar.js';
+import { indexTar, writeTar, type TarWriteEntry } from '../oci/tar.js';
 import { mergeLayerEntries } from '../oci/view.js';
 import type { ImageManifest } from '../oci/pull.js';
 import type { StoredRef } from '../oci/store.js';
@@ -43,8 +43,7 @@ function memStore(): PodStore {
 
 const decoder = new TextDecoder();
 
-/** path → content of a head's merged view (whiteouts applied). */
-async function treeOf(store: PodStore, digest: Digest): Promise<Map<string, string>> {
+async function readHead(store: PodStore, digest: Digest) {
   const manifest = JSON.parse(decoder.decode(await store.getBlob(digest))) as ImageManifest;
   const perLayer = [];
   const bytesByLayer: Uint8Array[] = [];
@@ -54,8 +53,14 @@ async function treeOf(store: PodStore, digest: Digest): Promise<Map<string, stri
     perLayer.push(indexTar(tar));
     bytesByLayer.push(tar);
   }
+  return { entries: mergeLayerEntries(perLayer).entries, bytesByLayer };
+}
+
+/** path → content of a head's merged view (whiteouts applied). */
+async function treeOf(store: PodStore, digest: Digest): Promise<Map<string, string>> {
+  const { entries, bytesByLayer } = await readHead(store, digest);
   const out = new Map<string, string>();
-  for (const [path, entry] of mergeLayerEntries(perLayer).entries) {
+  for (const [path, entry] of entries) {
     if (entry.type !== 'dir') {
       out.set(path, decoder.decode(bytesByLayer[entry.layer].subarray(entry.offset, entry.offset + entry.size)));
     }
@@ -208,5 +213,41 @@ describe('mergeHeads', () => {
     const editors = await headFrom(v0, { ...BASE, 'docs/b.md': 'B kept working\n' }, 'actor-c', { 'docs/b.md': T2 });
     const merged2 = await mergeHeads(store, a, editors);
     expect((await treeOf(store, merged2.manifestDigest)).get('/docs/b.md')).toBe('B kept working\n');
+  });
+
+  it('keeps restricted ancestors of a surviving edit when a concurrent head deletes the subtree', async () => {
+    const layer = async (entries: TarWriteEntry[]) => {
+      const tar = writeTar(entries);
+      return { digest: await store.putBlob(tar), size: tar.length, mediaType: 'application/vnd.oci.image.layer.v1.tar' };
+    };
+    const head = async (layers: ImageManifest['layers'], parents: Digest[]) => {
+      const config = Buffer.from(JSON.stringify({ rootfs: { type: 'layers', diff_ids: layers.map(l => l.digest) } }));
+      return store.putBlob(Buffer.from(JSON.stringify({
+        schemaVersion: 2, layers,
+        config: { digest: await store.putBlob(config), size: config.length, mediaType: 'application/vnd.oci.image.config.v1+json' },
+        annotations: { 'org.artipod.parents': JSON.stringify(parents) },
+      })));
+    };
+    const original = await layer([
+      { path: '/private', type: 'dir', mode: 0o700 },
+      { path: '/private/reports', type: 'dir', mode: 0o710 },
+      { path: '/private/reports/data', type: 'file', content: Buffer.from('before'), mtimeMs: +T0 },
+      { path: '/private/removed', type: 'dir', mode: 0o500 },
+    ]);
+    const base = await head([original], []);
+    const deletion = await layer([
+      { path: '/private/reports/.wh.data', type: 'file', mtimeMs: +T1 },
+      { path: '/.wh.private', type: 'file', mtimeMs: +T1 },
+    ]);
+    const removed = await head([original, deletion], [base]);
+    const edit = await layer([{ path: '/private/reports/data', type: 'file', content: Buffer.from('retained'), mtimeMs: +T2 }]);
+    const edited = await head([original, edit], [base]);
+    const merged = await mergeHeads(store, removed, edited);
+    expect((await mergeHeads(store, edited, removed)).manifestDigest).toBe(merged.manifestDigest);
+    const { entries } = await readHead(store, merged.manifestDigest);
+    expect(entries.get('/private')?.mode).toBe(0o700);
+    expect(entries.get('/private/reports')?.mode).toBe(0o710);
+    expect(entries.has('/private/removed')).toBe(false);
+    expect((await treeOf(store, merged.manifestDigest)).get('/private/reports/data')).toBe('retained');
   });
 });
