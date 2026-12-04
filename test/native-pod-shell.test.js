@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { createSocketRelay } from '../dist/native/socket-relay.js';
 import { chmod, access, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
@@ -120,16 +123,40 @@ test('only the opted-in command receives the private socket endpoint', { skip: !
   t.after(() => new Promise(resolve => server.close(resolve)));
   await chmod(socketPath, 0o600);
   const pod = await sandbox();
-  const command = `python3 -c "import socket; print(socket.create_connection(('127.0.0.1', 13306), 2).recv(16).decode())"`;
+  const command = 'exec 9<>/dev/tcp/127.0.0.1/13306 || exit 1; cat <&9';
   const scoped = createNativePodShell(pod, { root: directory, endpoint: { port: 13306, socketPath } });
   const result = await scoped.exec(command);
   assert.equal(result.exitCode, 0, result.stderr);
   assert.equal(result.stdout.trim(), 'scoped');
   assert.equal(connections, 1, 'readiness must not open the host socket');
-  // The sandbox's own HTTP proxy already holds this port.
-  const collision = createNativePodShell(pod, { root: directory, endpoint: { port: 3128, socketPath } });
-  await assert.rejects(collision.exec('touch ran'), /Shell relay failed to listen on 127\.0\.0\.1:3128/);
+  for (const port of [1080, 3128]) {
+    const reserved = createNativePodShell(pod, { root: directory, endpoint: { port, socketPath } });
+    await assert.rejects(reserved.exec('touch ran'), new RegExp(`Port ${port} is reserved`));
+  }
   await assert.rejects(pod.zfs.promises.stat('/ran'), { code: 'ENOENT' });
   const ordinary = createNativePodShell(pod, { root: directory });
   assert.notEqual((await ordinary.exec(command)).exitCode, 0);
+});
+
+test('a conflicting listener cannot acknowledge startup for the native relay', { skip: !linux }, async t => {
+  // Outside a fresh network namespace we can deliberately occupy the port.
+  const occupied = createServer();
+  occupied.listen(0, '127.0.0.1');
+  await once(occupied, 'listening');
+  t.after(() => new Promise(resolve => occupied.close(resolve)));
+  const directory = await mkdtemp(join(tmpdir(), 'artipod-relay-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const socketPath = join(directory, 'service.sock');
+  const upstream = createServer();
+  upstream.listen(socketPath);
+  await once(upstream, 'listening');
+  t.after(() => new Promise(resolve => upstream.close(resolve)));
+  await chmod(socketPath, 0o600);
+
+  const relay = await createSocketRelay({ socketPath, port: occupied.address().port }, '/bin/sh', directory);
+  const marker = join(directory, 'agent-started');
+  await assert.rejects(promisify(execFile)(relay, ['-c', 'touch "$1"', 'sh', marker], { timeout: 5000 }), {
+    code: 125, stderr: /Shell relay failed to listen/,
+  });
+  await assert.rejects(access(marker), { code: 'ENOENT' });
 });
