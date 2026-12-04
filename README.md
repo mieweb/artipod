@@ -169,6 +169,16 @@ const out = await pod.executeCommand('grep -r TODO /context/src | wc -l');
 
 See [docs/linux.md](docs/linux.md) for the full server story (realizers, OCI-layout store, systemd).
 
+### Native Bash and Python with SRT
+
+```sh
+npm install artipod @anthropic-ai/sandbox-runtime@0.0.83
+npx artipod run --rm --runtime srt reports:latest -c 'python3 count_rows.py data.csv'
+npx artipod run -it --runtime srt reports:latest
+```
+
+SRT runs the host's programs in a confined shell on macOS or Linux. Artipod materializes the OCI layers on verified protected storage. The interactive command keeps the workspace and prints its pod ID for the next session. [Native shell setup and storage requirements](docs/srt.md)
+
 ### An agent working inside a pod (✅ `@artipod/core/agent`)
 
 ```ts

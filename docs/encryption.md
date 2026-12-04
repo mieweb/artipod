@@ -260,10 +260,10 @@ finishes. A dead process leaves a stale lock that fails closed: the adapter does
 not automatically steal it. An operator may remove it only after checking that
 no process owns the private directory.
 
-This adapter provides encrypted storage for Artipod's virtual filesystem. It
-does not expose a plaintext host mount for ordinary programs, implement FUSE or
-OverlayFS, or add an SRT/native shell execution bridge. Host programs must not
-edit its raw encrypted records.
+This adapter provides encrypted storage for Artipod's virtual filesystem.
+Its raw encrypted records must only be edited through the storage API. The
+native SRT CLI materializes OCI data on a separately verified host filesystem.
+See [SRT storage and lifecycle](srt.md).
 
 ## Key hierarchy
 

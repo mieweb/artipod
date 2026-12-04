@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `artipod run --runtime srt` launches native host Bash on macOS and Linux.
+  Run a command with `-c` or start an interactive shell with `-it`. OCI refs
+  open as writable workspaces on verified protected storage. Native Python
+  and other installed system tools can read and modify those files.
+  See [native shell execution](docs/srt.md) for platform requirements.
+
 ### Changed
 
 - Node.js 22 or later is now required (`engines` `>=22.0.0`); Node 20 reached

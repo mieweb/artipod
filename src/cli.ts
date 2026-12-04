@@ -102,6 +102,9 @@ const HELP = `usage:
 flags for run:
   -i, -t, -it        interactive shell (default when stdin is a TTY and no -c)
   -c <command>       run one shell line and exit with its code
+  --runtime <name>   just-bash (default) or srt (native host Bash on macOS/Linux).
+                     srt runs from the workspace directory on verified protected storage.
+                     With --rm, changes last for the session. See docs/srt.md.
   --rm               ephemeral pod: keep nothing after exit (lives in RAM)
   --disk             with --rm: back the pod by a deleted-on-exit temp dir instead of
                      RAM (for working sets bigger than memory)
@@ -135,6 +138,7 @@ examples:
   artipod run -it 500edf8b             # resume a kept pod by id prefix (see: artipod pods)
   artipod run -it alpine:3.22          # registry image, cloned into the pod root
   artipod run -it field/notes:1        # a ref you pushed earlier (from --store)
+  artipod run --runtime srt field/notes:1 -c 'python3 count_rows.py data.csv'
   artipod run --rm -it                 # throwaway: RAM only, gone on exit
   artipod import ~/proj team/proj:1    # folder → image in the store; run it later by ref
   artipod run -it --base ~/skel --base ./patches   # stack folders (later wins)
@@ -161,6 +165,7 @@ flags:
 ${SERVE_FLAGS}`;
 
 interface RunArgs {
+  runtime: 'just-bash' | 'srt';
   ref?: string;
   interactive: boolean;
   command?: string;
@@ -347,6 +352,7 @@ function parseArgs(
     exit(2);
   }
   const out: RunArgs = {
+    runtime: 'just-bash',
     interactive: false,
     store: env.ARTIPOD_STORE ?? resolve(homedir(), '.artipod/store'),
     podsRoot: defaultPodsRoot,
@@ -359,8 +365,17 @@ function parseArgs(
   let sawInteractiveFlag = false;
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
+    if (['--dir', '--pods', '--store', '--at', '--base', '-v', '--volume'].includes(a) &&
+        rest[i + 1] === undefined) throw new Error(`run: ${a} requires a path`);
     if (a === '-i' || a === '-t' || a === '-it' || a === '-ti') sawInteractiveFlag = true;
-    else if (a === '-c') out.command = rest[++i];
+    else if (a === '-c') {
+      out.command = rest[++i];
+      if (out.command === undefined) throw new Error('run: -c requires a command');
+    } else if (a === '--runtime') {
+      const runtime = rest[++i];
+      if (runtime !== 'just-bash' && runtime !== 'srt') throw new Error('run: --runtime requires just-bash or srt');
+      out.runtime = runtime;
+    }
     else if (a === '--rm') out.rm = true;
     else if (a === '--disk') out.disk = true;
     else if (a === '--dir') out.dir = rest[++i];
@@ -925,9 +940,15 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (!parsed.command && !parsed.interactive) {
+  if (parsed.command === undefined && !parsed.interactive) {
     stdout.write('artipod run: nothing to do (no -c command and stdin is not a TTY) — did you mean -it?\n');
     exit(2);
+  }
+  if (parsed.runtime === 'srt') {
+    const { runNativePod } = await import('./native/session.js');
+    const resumed = parsed.ref && !parsed.rm && !parsed.dir ? await findPod(resolve(parsed.podsRoot), parsed.ref) : null;
+    process.exitCode = await runNativePod(parsed, resumed);
+    return;
   }
   // Bad --base/-v paths fail here, before a kept pod dir is minted.
   for (const base of parsed.bases) await assertDirectory('run --base', parseBaseSpec(base).dir);
@@ -961,7 +982,7 @@ async function main(): Promise<void> {
     exit(code);
   };
 
-  if (parsed.command) {
+  if (parsed.command !== undefined) {
     const sandbox = pod.createSandbox();
     const r = await sandbox.exec(parsed.command);
     if (r.stdout) stdout.write(r.stdout);

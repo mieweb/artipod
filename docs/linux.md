@@ -15,6 +15,9 @@ On Linux, artipod runs as ordinary Node — same `@artipod/core` code as the bro
 
 ## Execution backends
 
+The CLI also offers native host Bash via `artipod run --runtime srt` on
+macOS and Linux. See [SRT setup, storage, and shell lifecycle](srt.md).
+
 ### just-bash isolate ✅
 
 Same interpreter as the browser ([bash-isolate.md](bash-isolate.md)). Server sessions (from artipod-sync, moving to `@artipod/core/manager`): per-session pods with TTL eviction, `hardened` execution-limit profile, per-fs byte caps, in-flight guards, optional bearer auth. ZenFS + just-bash must be externalized from the Next/webpack server bundle (`serverComponentsExternalPackages`).
