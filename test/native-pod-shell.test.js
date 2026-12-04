@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { access, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, access, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -106,4 +108,22 @@ test('a lost worker terminates its native command and retires its protected chec
     });
   } finally { await worker.terminate(); }
   await waitFor(async () => !(await readdir(working)).length);
+});
+
+test('only the opted-in command receives the private socket endpoint', { skip: !linux }, async t => {
+  const directory = await checkedRoot(t);
+  const socketPath = join(directory, 'reader.sock');
+  const server = createServer(socket => { socket.end('scoped'); });
+  server.listen(socketPath);
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await chmod(socketPath, 0o600);
+  const pod = await sandbox();
+  const command = `python3 -c "import socket; print(socket.create_connection(('127.0.0.1', 13306), 2).recv(16).decode())"`;
+  const scoped = createNativePodShell(pod, { root: directory, endpoint: { port: 13306, socketPath } });
+  const result = await scoped.exec(command);
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.stdout.trim(), 'scoped');
+  const ordinary = createNativePodShell(pod, { root: directory });
+  assert.notEqual((await ordinary.exec(command)).exitCode, 0);
 });

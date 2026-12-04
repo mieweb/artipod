@@ -3,12 +3,12 @@ import { on } from 'node:events';
 import { mkdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SandboxExecResult } from '../sandbox/types.js';
-import { requireSrt, runSrtShell } from './runner.js';
+import { requireSrt, runSrtShell, type SrtSocketEndpoint } from './runner.js';
 import { createProtectedVolume } from './volume.js';
 import { assertSrtSessionPaths } from './writable-path.js';
 
 export type ShellReply = { directory: string } | { result: SandboxExecResult } | { error: string };
-export type ShellRequest = { command: string } | 'cancel' | 'finish';
+export type ShellRequest = { command: string; endpoint?: SrtSocketEndpoint } | 'cancel' | 'finish';
 
 function send(reply: ShellReply): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -32,11 +32,11 @@ function outputBuffer() {
   };
 }
 
-async function run(directory: string, scratchDirectory: string, command: string, signal: AbortSignal): Promise<SandboxExecResult> {
+async function run(directory: string, scratchDirectory: string, command: string, signal: AbortSignal, endpoint?: SrtSocketEndpoint): Promise<SandboxExecResult> {
   const output = { stdout: outputBuffer(), stderr: outputBuffer() };
   let started = false;
   const exitCode = await runSrtShell(directory, command, {
-    signal, scratchDirectory, onStarted: () => { started = true; },
+    signal, scratchDirectory, endpoint, onStarted: () => { started = true; },
     onOutput: (stream, bytes) => output[stream].append(bytes),
   });
   signal.throwIfAborted();
@@ -77,7 +77,7 @@ async function ownCheckout(): Promise<void> {
         const request = message as ShellRequest;
         if (request === 'finish') break;
         if (request === 'cancel') continue;
-        await send({ result: await run(directory, scratch, request.command, signal) });
+        await send({ result: await run(directory, scratch, request.command, signal, request.endpoint) });
       }
     } finally {
       await volume.close().catch(error => { process.exitCode = 1; throw error; });

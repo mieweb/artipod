@@ -47,6 +47,8 @@ Each `shell.exec(command, { signal })` starts Bash in a fresh private checkout o
 
 The defaults are 30 seconds per command, 4,096 entries, 64 MiB of file data, and 32 KiB of captured output per stream. Hosts can set `timeoutMs`, `maxEntries`, and `maxBytes`. Use a short protected root path to leave room for SRT's Unix sockets. The host filesystem quota also bounds scratch and command output files while Bash is running. Links and special files produce a tool error. Commands start at the checkout root with fresh shell state. This API supports Linux because the PID namespace retires native descendants before reconciliation. Losing the parent process or worker thread cancels the command and retires its checkout.
 
+A Linux embedder can pass `endpoint: { socketPath, port }` alongside `root` when creating a shell for an authorized invocation. Programs in that command's network namespace can connect to `127.0.0.1:port`. The relay forwards to the supplied host Unix socket and requires `/usr/bin/socat`. Use a canonical socket path, a host-owned private directory and socket mode 0600. The embedder scopes and closes the service, cancels the command on revocation, and checks authorization before persisting results. Create the ordinary shell without an endpoint.
+
 ## Host requirements
 
 Use Node.js 22.12 or later. Install the CLI and its optional native runtime in the same project, then use `npx artipod` to select that installation.
