@@ -1,6 +1,6 @@
 /**
  * Overlay write-back (sync plan Phase E, Decision D7): the CoW upper of an
- * opened basis becomes appended per-file layers on the ref's head —
+ * opened basis appends layers for files and directories to the ref's head —
  * `echo hi > testfile.txt` really does upload a new layer, `rm` uploads a
  * whiteout. The new head keeps the basis layers verbatim (placeholders
  * stay lazy for every other client) and links the previous head through
@@ -51,51 +51,47 @@ export interface OverlayHeadOptions {
 export interface OverlayHeadResult {
   changed: boolean;
   manifestDigest: Digest;
-  /** Overlay layers on the new head (files + whiteout layer when present). */
+  /** Counts file and directory layers plus the whiteout layer when present. */
   overlayLayers: number;
 }
 
-interface UpperFile {
-  podPath: string;
-  content: Uint8Array;
-  mode: number;
-  mtimeMs: number;
-}
+type UpperEntry = TarWriteEntry & { mtimeMs: number };
 
-async function walkUpper(zfs: ZenFsLike, upperAt: string): Promise<UpperFile[]> {
+async function walkUpper(zfs: ZenFsLike, upperAt: string): Promise<UpperEntry[]> {
   const p = zfs.promises;
-  const out: UpperFile[] = [];
+  const out: UpperEntry[] = [];
   const visit = async (dir: string, rel: string): Promise<void> => {
     let names: string[];
     try {
       names = (await p.readdir(dir)) as string[];
-    } catch {
-      return;
+    } catch (error) {
+      if (dir === upperAt && (error as { code?: string }).code === 'ENOENT') return;
+      throw error;
     }
     for (const name of names) {
       const full = `${dir}/${name}`;
       const podPath = `${rel}/${name}`;
       const stats = await p.stat(full);
+      const metadata = { path: podPath, mode: Number(stats.mode) & 0o7777, mtimeMs: Number(stats.mtimeMs) };
       if (stats.isDirectory()) {
+        out.push({ ...metadata, type: 'dir' });
         await visit(full, podPath);
       } else if (stats.isFile()) {
         const raw = (await p.readFile(full)) as Uint8Array;
         out.push({
-          podPath,
+          ...metadata, type: 'file',
           content: new Uint8Array(raw.buffer as ArrayBuffer, raw.byteOffset, raw.byteLength),
-          mode: Number(stats.mode) & 0o7777,
-          mtimeMs: Number(stats.mtimeMs),
         });
       }
     }
   };
   await visit(upperAt, '');
-  return out.sort((a, b) => (a.podPath < b.podPath ? -1 : 1));
+  return out.sort((a, b) => (a.path < b.path ? -1 : 1));
 }
 
 /**
  * Rebuild the ref's head from (current head minus our previous overlay
- * layers) + one per-file layer per upper file + one whiteout layer.
+ * layers) + a layer per upper entry + a whiteout layer if needed.
  * Deterministic for a given upper state, so a re-push is a no-op.
  */
 export async function buildOverlayHead(options: OverlayHeadOptions): Promise<OverlayHeadResult> {
@@ -108,11 +104,11 @@ export async function buildOverlayHead(options: OverlayHeadOptions): Promise<Ove
   };
   const headDiffIds = headConfig.rootfs?.diff_ids ?? [];
 
-  const upperFiles = await walkUpper(zfs, upperAt);
+  const upperEntries = await walkUpper(zfs, upperAt);
   // A COMPLETELY empty overlay says nothing — never let it strip previous
   // pushes (a fresh session's in-memory upper starts empty; deleting
   // everything on purpose flows through deletions/whiteouts instead).
-  if (upperFiles.length === 0 && deletions.size === 0) {
+  if (upperEntries.length === 0 && deletions.size === 0) {
     return { changed: false, manifestDigest: head.manifestDigest, overlayLayers: 0 };
   }
 
@@ -121,7 +117,7 @@ export async function buildOverlayHead(options: OverlayHeadOptions): Promise<Ove
   // every previously pushed file — false after the upper is emptied or a
   // fresh session begins, and it silently dropped the missing paths.
   const deleted = [...deletions.entries()].sort(([a], [b]) => (a < b ? -1 : 1));
-  const superseded = new Set<string>(upperFiles.map((f) => f.podPath));
+  const superseded = new Set<string>(upperEntries.map((entry) => entry.path));
   for (const [path] of deleted) superseded.add(path);
   const emitWhiteout = deleted.length > 0;
 
@@ -150,11 +146,11 @@ export async function buildOverlayHead(options: OverlayHeadOptions): Promise<Ove
     overlayLayers += 1;
   };
 
-  for (const file of upperFiles) {
+  for (const entry of upperEntries) {
     await putLayer(
       await buildFileLayer(
-        [{ path: file.podPath, type: 'file', content: file.content, mode: file.mode, mtimeMs: file.mtimeMs }],
-        { path: file.podPath, mtimeMs: file.mtimeMs, actor, ...(permanent ? {} : { overlay: actor }) },
+        [entry],
+        { path: entry.path, mtimeMs: entry.mtimeMs, actor, ...(permanent ? {} : { overlay: actor }) },
       ),
     );
   }

@@ -25,6 +25,7 @@ async function execute(sandbox: Sandbox, options: NativePodShellOptions, command
   });
   const ended = new AbortController();
   const exit = once(child, 'exit').finally(() => ended.abort());
+  const checkoutSignal = AbortSignal.any([signal, ended.signal]);
   const receive = async () => {
     const [message] = await once(child, 'message', { signal: ended.signal });
     signal.throwIfAborted();
@@ -45,7 +46,7 @@ async function execute(sandbox: Sandbox, options: NativePodShellOptions, command
       const result = await response;
       if (!('result' in result)) throw new Error('The native pod command did not return a result');
       return result.result;
-    }, { signal, maxEntries: options.maxEntries, maxBytes: options.maxBytes });
+    }, { signal: checkoutSignal, maxEntries: options.maxEntries, maxBytes: options.maxBytes });
     outcome = { result };
   } catch (error) {
     outcome = { error };

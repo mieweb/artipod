@@ -12,7 +12,7 @@ export interface NativeProjectTreeOptions {
   signal?: AbortSignal;
 }
 type ProjectFs = ZenFsLike['promises'];
-type DirectoryEntry = { kind: 'directory' };
+type DirectoryEntry = { kind: 'directory'; mode: number };
 type OriginalEntry = DirectoryEntry | { kind: 'file'; digest: string; mode: number };
 type OutputEntry = DirectoryEntry | { kind: 'file'; mode: number; bytes?: Buffer };
 
@@ -77,28 +77,48 @@ function assertRegularFile(stat: { isFile(): boolean; nlink: number }, path: str
   }
 }
 
+// A virtual read can wait for remote hydration and does not accept a signal.
+// Race just that read. The caller still waits for every native write it starts.
+async function stagingRead<T>(signal: AbortSignal | undefined, read: () => Promise<T>): Promise<T> {
+  if (!signal) return read();
+  signal.throwIfAborted();
+  let onAbort!: () => void;
+  const interrupted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    const value = await Promise.race([read(), interrupted]);
+    signal.throwIfAborted();
+    return value;
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 async function stageProject(fs: ProjectFs, directory: string, limits: NativeProjectTreeOptions) {
   const original = new Map<string, OriginalEntry>();
   const budget = treeBudget(limits);
   async function stage(parent: string, depth: number): Promise<void> {
     if (depth > MAX_DEPTH) throw new Error('Native project tree depth limit exceeded');
-    for (const name of await fs.readdir('/' + parent)) {
+    for (const name of await stagingRead(limits.signal, () => fs.readdir('/' + parent))) {
       budget.countEntry();
       const path = childPath(parent, name);
       const virtualPath = '/' + path;
       const stagedPath = join(directory, path);
-      const stat = await fs.lstat(virtualPath);
+      const stat = await stagingRead(limits.signal, () => fs.lstat(virtualPath));
+      const mode = stat.mode & 0o777;
       if (stat.isDirectory()) {
         await native.mkdir(stagedPath, { mode: 0o700 });
-        original.set(path, { kind: 'directory' });
+        original.set(path, { kind: 'directory', mode });
         await stage(path, depth + 1);
+        await native.chmod(stagedPath, mode);
       } else {
         assertRegularFile(stat, path, true);
         budget.countBytes(stat.size);
-        const bytes = await fs.readFile(virtualPath);
+        const bytes = await stagingRead(limits.signal, () => fs.readFile(virtualPath));
         if (bytes.byteLength !== stat.size)
           throw new Error('Project file size changed during staging');
-        const mode = stat.mode & 0o777;
         await native.writeFile(stagedPath, bytes, { flag: 'wx', mode: 0o600 });
         await native.chmod(stagedPath, mode);
         original.set(path, { kind: 'file', digest: fileDigest(bytes), mode });
@@ -151,7 +171,11 @@ async function inspectOutput(directory: string, original: Map<string, OriginalEn
       const stagedPath = join(directory, path);
       const stat = await native.lstat(stagedPath);
       if (stat.isDirectory()) {
-        output.set(path, { kind: 'directory' });
+        const mode = stat.mode & 0o777;
+        output.set(path, { kind: 'directory', mode });
+        // Native writers have stopped. Traverse even a mode-000 directory in
+        // this private checkout, retaining its actual mode for the virtual tree.
+        if ((mode & 0o700) !== 0o700) await native.chmod(stagedPath, mode | 0o700);
         await inspect(path, depth + 1);
       } else {
         assertRegularFile(stat, path);
@@ -167,12 +191,29 @@ async function inspectOutput(directory: string, original: Map<string, OriginalEn
 }
 
 async function reconcile(fs: ProjectFs, original: Map<string, OriginalEntry>, output: Map<string, OutputEntry>, signal?: AbortSignal): Promise<void> {
+  // A command can make a directory writable, edit its children, then restore
+  // its original mode. Open only ancestors needed by actual changes.
+  const unlocked = new Set<string>();
+  async function prepareParents(path: string): Promise<void> {
+    const separator = path.lastIndexOf('/');
+    if (separator < 0) return;
+    const parent = path.slice(0, separator);
+    await prepareParents(parent);
+    const entry = original.get(parent);
+    if (entry?.kind === 'directory' && (entry.mode & 0o700) !== 0o700 && !unlocked.has(parent)) {
+      signal?.throwIfAborted();
+      await fs.chmod('/' + parent, entry.mode | 0o700);
+      unlocked.add(parent);
+    }
+  }
+
   // The original traversal inserted parents first. Remove children first,
   // including the old children of any directory that became a regular file.
   // Never recursively delete a path that wasn't in the original snapshot.
   for (const [path, previous] of Array.from(original).reverse()) {
     signal?.throwIfAborted();
     if (output.get(path)?.kind === previous.kind) continue;
+    await prepareParents(path);
     if (previous.kind === 'directory') await fs.rmdir('/' + path);
     else await fs.unlink('/' + path);
   }
@@ -181,11 +222,25 @@ async function reconcile(fs: ProjectFs, original: Map<string, OriginalEntry>, ou
     const virtualPath = '/' + path;
     const previous = original.get(path);
     if (next.kind === 'directory') {
-      if (previous?.kind !== 'directory') await fs.mkdir(virtualPath);
+      if (previous?.kind !== 'directory') {
+        await prepareParents(path);
+        await fs.mkdir(virtualPath, { mode: 0o700 });
+      }
     } else {
+      if (next.bytes === undefined && previous?.kind === 'file' && previous.mode === next.mode) continue;
+      await prepareParents(path);
       if (next.bytes !== undefined) await fs.writeFile(virtualPath, next.bytes);
       if (previous?.kind !== 'file' || previous.mode !== next.mode) await fs.chmod(virtualPath, next.mode);
     }
+  }
+  // Finalize directory modes only after their children, deepest first.
+  for (const [path, next] of Array.from(output).reverse()) {
+    if (next.kind !== 'directory') continue;
+    const previous = original.get(path);
+    if (previous?.kind === 'directory' && previous.mode === next.mode && !unlocked.has(path)) continue;
+    signal?.throwIfAborted();
+    await prepareParents(path);
+    await fs.chmod('/' + path, next.mode);
   }
 }
 

@@ -6,6 +6,7 @@ import { createZenFsPod, type ZenFsPod } from '../realize/zenfs.js';
 import { generateBlobKey, isEncryptedBlob } from '../oci/cipher.js';
 import { nodePodFs } from '../nodePodFs.js';
 import { OciLayoutPodStore } from '../manager/pod-store.js';
+import { mergeHeads } from '../manager/merge.js';
 import { publishDirectory } from '../server/folder.js';
 import { withNativeProjectTree } from './project-tree.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -73,6 +74,61 @@ describe('SRT project tree adapter', () => {
     };
     await expect(withNativeProjectTree(project.zfs, work, run)).rejects.toThrow('interrupted');
     expect(await fs.readFile('/note', 'utf8')).toBe('original');
+  });
+
+  it('preserves new and existing directory permissions, including modes restored after child edits', async () => {
+    const fs = project.zfs.promises;
+    await fs.mkdir('/existing', { mode: 0o750 });
+    await fs.mkdir('/readonly');
+    await fs.writeFile('/readonly/before', 'old');
+    await fs.chmod('/readonly', 0o550);
+    await withNativeProjectTree(project.zfs, work, async (dir) => {
+      const existing = join(dir, 'existing');
+      const readonly = join(dir, 'readonly');
+      expect((await native.stat(existing)).mode & 0o777).toBe(0o750);
+      expect((await native.stat(readonly)).mode & 0o777).toBe(0o550);
+      await native.chmod(existing, 0o700);
+      await native.chmod(readonly, 0o750);
+      await native.unlink(join(readonly, 'before'));
+      await native.writeFile(join(readonly, 'after'), 'new');
+      await native.chmod(readonly, 0o550);
+      await native.mkdir(join(existing, 'private'), { mode: 0o700 });
+      await native.mkdir(join(existing, 'locked'));
+      await native.writeFile(join(existing, 'locked', 'child'), 'retained');
+      await native.chmod(join(existing, 'locked'), 0);
+    });
+    expect((await fs.lstat('/existing')).mode & 0o777).toBe(0o700);
+    expect((await fs.lstat('/existing/private')).mode & 0o777).toBe(0o700);
+    expect((await fs.lstat('/readonly')).mode & 0o777).toBe(0o550);
+    expect(await fs.readdir('/readonly')).toEqual(['after']);
+    expect((await fs.lstat('/existing/locked')).mode & 0o777).toBe(0);
+    await fs.chmod('/existing/locked', 0o700);
+    expect(await fs.readFile('/existing/locked/child', 'utf8')).toBe('retained');
+  });
+
+  it('stops waiting for lazy staging data and never writes it into a retired checkout', async () => {
+    const fs = project.zfs.promises;
+    await fs.writeFile('/lazy', 'data');
+    let requested!: () => void;
+    const reading = new Promise<void>(resolve => { requested = resolve; });
+    let release!: () => void;
+    const dataReady = new Promise<void>(resolve => { release = resolve; });
+    vi.spyOn(fs, 'readFile').mockImplementationOnce(() => {
+      requested();
+      return dataReady.then(() => Buffer.from('data'));
+    });
+    const cancel = new AbortController();
+    const run = vi.fn();
+    const staging = withNativeProjectTree(project.zfs, work, run, { signal: cancel.signal });
+    await reading;
+    cancel.abort(new Error('turn expired'));
+    await expect(staging).rejects.toThrow('turn expired');
+    await native.rmdir(work);
+    await native.mkdir(work, { mode: 0o700 });
+    release();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(await native.readdir(work)).toEqual([]);
+    expect(run).not.toHaveBeenCalled();
   });
 
   it('cancels after a command finishes and before importing its tree', async () => {
@@ -165,7 +221,7 @@ it('pushes edits to a lazy encrypted project ref for the next turn', async () =>
     const initial = join(scratch, 'initial');
     await native.mkdir(initial);
     await native.writeFile(join(initial, 'input'), 'shared input');
-    await publishDirectory(remote, initial, ref, { actor: 'fixture' });
+    const base = await publishDirectory(remote, initial, ref, { actor: 'fixture' });
     const open = (actor: string) =>
       createZenFsPod(
         {
@@ -182,8 +238,10 @@ it('pushes edits to a lazy encrypted project ref for the next turn', async () =>
     const confined = pod.createSandbox({ confineTo: '/project' });
     await withNativeProjectTree(confined.zfs, work, async (dir) => {
       expect(await native.readFile(join(dir, 'input'), 'utf8')).toBe('shared input');
-      await native.rename(join(dir, 'input'), join(dir, 'output'));
-      await native.appendFile(join(dir, 'output'), ' updated');
+      await native.mkdir(join(dir, 'private'), { mode: 0o700 });
+      await native.mkdir(join(dir, 'private', 'locked'), { mode: 0 });
+      await native.rename(join(dir, 'input'), join(dir, 'private', 'output'));
+      await native.appendFile(join(dir, 'private', 'output'), ' updated');
     });
     expect(await pod.pushBasis()).not.toBeNull();
     const blobs = join(storeDirectory, 'blobs', 'sha256');
@@ -194,9 +252,20 @@ it('pushes edits to a lazy encrypted project ref for the next turn', async () =>
     confined.dispose();
     pod.dispose();
 
+    // Another host changes the ref from the original basis. Reopening the
+    // merged head must retain directory metadata, including an empty mode-000 directory.
+    const nativeHead = (await remote.getRef(ref))!;
+    await remote.putRef(ref, base.manifestDigest, nativeHead.mediaType);
+    await native.writeFile(join(initial, 'new-file'), 'other editor');
+    const other = await publishDirectory(remote, initial, ref, { actor: 'other' });
+    const merged = await mergeHeads(remote, nativeHead.manifestDigest, other.manifestDigest);
+    expect(merged.kind).toBe('merged');
+    await remote.putRef(ref, merged.manifestDigest, nativeHead.mediaType);
     pod = await open('next-turn');
-    expect(await pod.zfs.promises.readdir('/project')).toEqual(['output']);
-    expect(await pod.zfs.promises.readFile('/project/output', 'utf8')).toBe('shared input updated');
+    expect((await pod.zfs.promises.readdir('/project')).sort()).toEqual(['new-file', 'private']);
+    expect((await pod.zfs.promises.lstat('/project/private')).mode & 0o777).toBe(0o700);
+    expect((await pod.zfs.promises.lstat('/project/private/locked')).mode & 0o777).toBe(0);
+    expect(await pod.zfs.promises.readFile('/project/private/output', 'utf8')).toBe('shared input updated');
   } finally {
     pod?.dispose();
     await native.rm(scratch, { recursive: true, force: true });
