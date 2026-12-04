@@ -60,12 +60,34 @@ describe('native OCI image', () => {
     expect(await fs.readdir(root)).toEqual(['image']);
   });
 
+  it('applies .. after following a directory symlink and preserves in-image link targets', async () => {
+    const digest = await image([
+      { path: 'catalog/note', content: 'catalog' },
+      { path: 'data/current/note', content: 'current' },
+      { path: 'data/current/parts', type: 'dir' },
+      { path: 'catalog/source', type: 'symlink', linkTarget: '/data/current/parts' },
+      { path: 'catalog/selected', type: 'symlink', linkTarget: 'source/../note' },
+      { path: 'catalog/absolute', type: 'symlink', linkTarget: '/catalog/source/../note' },
+      { path: 'catalog/plain', type: 'symlink', linkTarget: '../data/current/parts/../note' },
+      { path: 'catalog/dangling', type: 'symlink', linkTarget: 'missing/../note' },
+    ]);
+    await materializeNativeImage(store, digest, root, '/image');
+    const catalog = join(root, 'image/catalog');
+    for (const name of ['selected', 'absolute', 'plain']) expect(await fs.readFile(join(catalog, name), 'utf8')).toBe('current');
+    expect(await fs.readlink(join(catalog, 'selected'))).toBe('source/../note');
+    expect(await fs.readlink(join(catalog, 'absolute'))).toBe('../catalog/source/../note');
+    expect(await fs.readlink(join(catalog, 'plain'))).toBe('../data/current/parts/../note');
+    await expect(fs.stat(join(catalog, 'dangling'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it.each<[string, TarSpec[]]>([
     ['traversal', [{ path: 'sub/../escape', content: 'unsafe' }]],
     ['reserved metadata', [{ path: '.ARTIPOD/file', content: 'unsafe' }]],
     ['metadata whiteout', [{ path: '.wh..artipod' }]],
     ['metadata link target', [{ path: 'alias', type: 'symlink', linkTarget: '/.artipod/keys' }]],
     ['upward link', [{ path: 'a/b/link', type: 'symlink', linkTarget: '../../../outside' }]],
+    ['upward step at the resolved image root', [{ path: 'top', type: 'symlink', linkTarget: '/' }, { path: 'ref', type: 'symlink', linkTarget: 'top/../unused' }]],
+    ['cyclic symlinks', [{ path: 'first-link', type: 'symlink', linkTarget: 'second-link' }, { path: 'second-link', type: 'symlink', linkTarget: 'first-link' }]],
     ['link parent', [{ path: 'dir', type: 'symlink', linkTarget: 'elsewhere' }, { path: 'dir/child', content: 'unsafe' }]],
     ['hardlink to symlink', [{ path: 'alias', type: 'symlink', linkTarget: 'file' }, { path: 'hard', type: 'hardlink', linkTarget: 'alias' }]],
     ['cyclic hardlinks', [{ path: 'a', type: 'hardlink', linkTarget: 'b' }, { path: 'b', type: 'hardlink', linkTarget: 'a' }]],

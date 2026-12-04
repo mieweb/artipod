@@ -15,20 +15,36 @@ function checkPath(path: string): void {
   }
 }
 
-/** Convert an image link to an internal path before asking the host to create it. */
-function linkDestination(path: string, target?: string): string {
-  if (!target || target.includes('\0')) throw new Error(`Invalid native image link: ${path}`);
-  const parts = target.startsWith('/') ? [] : posix.dirname(path).split('/').filter(Boolean);
-  for (const component of target.split('/')) {
-    if (!component || component === '.') continue;
-    if (component === '..') {
-      if (!parts.length) throw new Error(`Image link escapes its workspace: ${path}`);
-      parts.pop();
-    } else parts.push(component);
+/** Validate against the final image tree, preserving the kernel's component-by-component lookup. */
+function nativeLinkTarget(path: string, target: string, entries: Map<string, ImageEntry>, visit: (name: string) => void): string {
+  let linksFollowed = 0;
+  function walk(parent: string, link: string): string {
+    if (!link || link.includes('\0')) throw new Error(`Invalid native image link: ${path}`);
+    if (++linksFollowed > 40) throw new Error(`Too many symbolic links in image target: ${path}`);
+    let current = link.startsWith('/') ? '/' : parent;
+    for (const component of link.split('/')) {
+      if (!component || component === '.') continue;
+      if (component === '..') {
+        if (current === '/') throw new Error(`Image link escapes its workspace: ${path}`);
+        current = posix.dirname(current);
+      } else {
+        const next = current === '/' ? '/' + component : current + '/' + component;
+        checkPath(next);
+        visit(next);
+        const entry = entries.get(next);
+        current = entry?.type === 'symlink' ? walk(current, entry.linkTarget ?? '') : next;
+      }
+    }
+    return current;
   }
-  const destination = '/' + parts.join('/');
-  checkPath(destination);
-  return destination;
+  const parent = posix.dirname(path);
+  walk(parent, target);
+  if (!target.startsWith('/')) return target;
+  // Rebase only the leading slash. Collapsing an interior name/.. would
+  // change its meaning when that name is a symlink or is missing.
+  const toRoot = posix.relative(parent, '/');
+  const fromRoot = target.replace(/^\/+/, '');
+  return (toRoot ? `${toRoot}/${fromRoot}` : fromRoot) || '.';
 }
 
 /** Apply whiteouts to the lower view, then process additions in tar order.
@@ -138,9 +154,9 @@ export async function materializeNativeImage(store: OciStore, digest: Digest, ro
     const name = posix.join(at, path);
     addAncestors(directories, entry.type === 'dir' ? name : posix.dirname(name));
     if (entry.type === 'symlink') {
-      const destination = linkDestination(path, entry.linkTarget);
-      addAncestors(targetNames, posix.join(at, destination));
-      symlinks.set(name, posix.relative(posix.dirname(path), destination) || '.');
+      const target = nativeLinkTarget(path, entry.linkTarget ?? '', entries,
+        visited => addAncestors(targetNames, posix.join(at, visited)));
+      symlinks.set(name, target);
     } else if (entry.type === 'file' || entry.type === 'hardlink') {
       const source = entry.source ?? entry;
       if (![source.offset, source.size].every(n => Number.isSafeInteger(n) && n >= 0) ||
