@@ -61,6 +61,32 @@ function readNumber(bytes: Uint8Array, offset: number, length: number): number {
   return text ? parseInt(text, 8) : 0;
 }
 
+/** Decode a member's size and bound its complete payload before advancing the tar cursor. */
+export function tarPayloadBounds(field: Uint8Array, paxSize: string | undefined, available: number): { size: number; paddedSize: number } {
+  if (field.length !== 12) throw new Error('Invalid tar size field');
+  let size: number;
+  if (field[0] & 0x80) {
+    if (field[0] & 0x40) throw new Error('Negative binary tar size');
+    size = readNumber(field, 0, field.length);
+  } else {
+    const octal = String.fromCharCode(...field).replace(/^[\0 ]+|[\0 ]+$/g, '');
+    if (/[^0-7]/.test(octal)) throw new Error('Invalid octal tar size');
+    size = octal ? parseInt(octal, 8) : 0;
+  }
+  if (!Number.isSafeInteger(size)) throw new Error('Tar size exceeds safe integer range');
+  // An empty PAX value clears the override and leaves the ustar value in effect.
+  if (paxSize) {
+    if (/[^0-9]/.test(paxSize)) throw new Error('Invalid PAX size');
+    size = Number(paxSize);
+    if (!Number.isSafeInteger(size)) throw new Error('PAX size exceeds safe integer range');
+  }
+  const blocks = Math.ceil(size / BLOCK);
+  if (!Number.isSafeInteger(available) || available < 0 || blocks > Math.floor(available / BLOCK)) {
+    throw new Error('Truncated tar payload or block padding');
+  }
+  return { size, paddedSize: blocks * BLOCK };
+}
+
 function normalizeTarPath(name: string): string {
   let p = name.replace(/\/+$/, '');
   if (p.startsWith('./')) p = p.slice(2);
@@ -73,12 +99,15 @@ function parsePax(content: Uint8Array): Record<string, string> {
   let i = 0;
   while (i < content.length) {
     const space = content.indexOf(0x20, i);
-    if (space === -1) break;
-    const total = parseInt(decoder.decode(content.subarray(i, space)), 10);
-    if (!Number.isFinite(total) || total <= 0) break;
+    if (space === -1) throw new Error('Invalid PAX record length');
+    const lengthText = decoder.decode(content.subarray(i, space));
+    const total = Number(lengthText);
+    if (!/^\d+$/.test(lengthText) || !Number.isSafeInteger(total) || total < space - i + 4 ||
+        total > content.length - i || content[i + total - 1] !== 0x0a) throw new Error('Invalid PAX record length');
     const record = decoder.decode(content.subarray(space + 1, i + total - 1)); // strip trailing \n
     const eq = record.indexOf('=');
-    if (eq !== -1) out[record.slice(0, eq)] = record.slice(eq + 1);
+    if (eq < 1) throw new Error('Invalid PAX record key');
+    out[record.slice(0, eq)] = record.slice(eq + 1);
     i += total;
   }
   return out;
@@ -98,12 +127,12 @@ export function indexTar(bytes: Uint8Array, options?: { rejectUnsupportedTypes?:
   let gnuLongLink: string | null = null;
   let globalPax: Record<string, string> = {};
 
-  while (offset + BLOCK <= bytes.length) {
+  while (offset < bytes.length) {
+    if (bytes.length - offset < BLOCK) throw new Error('Truncated tar header');
     if (isZeroBlock(bytes, offset)) break; // end-of-archive
 
     const rawName = readString(bytes, offset, 100);
     const mode = readNumber(bytes, offset + 100, 8);
-    const size = readNumber(bytes, offset + 124, 12);
     const mtimeMs = readNumber(bytes, offset + 136, 12) * 1000;
     const typeflag = String.fromCharCode(bytes[offset + 156] || 0x30);
     const linkname = readString(bytes, offset + 157, 100);
@@ -111,8 +140,13 @@ export function indexTar(bytes: Uint8Array, options?: { rejectUnsupportedTypes?:
     const prefix = magic.startsWith('ustar') ? readString(bytes, offset + 345, 155) : '';
 
     const dataOffset = offset + BLOCK;
+    const pax = paxOverrides ?? globalPax;
+    // PAX and GNU extension records have their own payload sizes. An override
+    // describes the subsequent member, including the position of its next header.
+    const extension = typeflag === 'x' || typeflag === 'g' || typeflag === 'L' || typeflag === 'K';
+    const { size, paddedSize } = tarPayloadBounds(bytes.subarray(offset + 124, offset + 136),
+      extension ? undefined : pax.size, bytes.length - dataOffset);
     const dataEnd = dataOffset + size;
-    let nextOffset = dataOffset + Math.ceil(size / BLOCK) * BLOCK;
 
     switch (typeflag) {
       case 'x': // PAX per-file
@@ -128,10 +162,8 @@ export function indexTar(bytes: Uint8Array, options?: { rejectUnsupportedTypes?:
         gnuLongLink = readString(bytes, dataOffset, size);
         break;
       default: {
-        const pax = paxOverrides ?? globalPax;
         const name = pax.path ?? gnuLongName ?? (prefix ? `${prefix}/${rawName}` : rawName);
         const link = pax.linkpath ?? gnuLongLink ?? linkname;
-        const realSize = pax.size !== undefined ? parseInt(pax.size, 10) : size;
         const path = normalizeTarPath(name);
 
         if (options?.rejectUnsupportedTypes) {
@@ -139,14 +171,6 @@ export function indexTar(bytes: Uint8Array, options?: { rejectUnsupportedTypes?:
           if (Object.keys(pax).some(key => key === 'GNU.sparse' || key.startsWith('GNU.sparse.')) ||
               pax['SCHILY.realsize'] !== undefined || pax['SCHILY.filetype'] === 'sparse' || pax['SUN.holesdata'] !== undefined) {
             throw new Error(`Unsupported sparse tar entry in image layer: ${path}`);
-          }
-          // PAX size overrides the ustar field for the member's payload and
-          // therefore determines where its following header begins.
-          if (pax.size !== undefined) {
-            if (!/^\d+$/.test(pax.size) || !Number.isSafeInteger(realSize) || realSize > bytes.length - dataOffset) {
-              throw new Error(`Invalid PAX size in image layer: ${path}`);
-            }
-            nextOffset = dataOffset + Math.ceil(realSize / BLOCK) * BLOCK;
           }
         }
         if (path !== '/') {
@@ -165,7 +189,7 @@ export function indexTar(bytes: Uint8Array, options?: { rejectUnsupportedTypes?:
               linkTarget: normalizeTarPath(link),
             });
           } else if (typeflag === '0' || typeflag === '' || typeflag === '\0' || typeflag === '7') {
-            entries.push({ path, type: 'file', size: realSize, offset: dataOffset, mode, mtimeMs });
+            entries.push({ path, type: 'file', size, offset: dataOffset, mode, mtimeMs });
           } else if (options?.rejectUnsupportedTypes) {
             throw new Error(`Unsupported tar entry in image layer: ${path} (type ${typeflag})`);
           }
@@ -176,7 +200,7 @@ export function indexTar(bytes: Uint8Array, options?: { rejectUnsupportedTypes?:
         gnuLongLink = null;
       }
     }
-    offset = nextOffset;
+    offset = dataOffset + paddedSize;
   }
   return entries;
 }
