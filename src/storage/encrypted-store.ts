@@ -238,16 +238,29 @@ class OpfsDirStore implements Store, AsyncMap {
     private readonly txCtor: TxCtor,
   ) {}
 
-  static async open(dir: FileSystemDirectoryHandle, txCtor: TxCtor, strict = false): Promise<OpfsDirStore> {
+  static async open(
+    dir: FileSystemDirectoryHandle, txCtor: TxCtor,
+    options: Pick<EncryptedStoreMountOptions, 'getKey' | 'strictCiphertext' | 'assertAccess'>,
+  ): Promise<OpfsDirStore> {
     const known = new Set<number>();
+    const staged: number[] = [];
     for await (const name of (dir as unknown as { keys(): AsyncIterable<string> }).keys()) {
+      const pending = /^\.new-(0|[1-9]\d*)$/.exec(name);
+      if (pending && Number.isSafeInteger(Number(pending[1]))) {
+        staged.push(Number(pending[1]));
+        continue;
+      }
       const id = Number(name);
-      if (strict && (!/^(0|[1-9]\d*)$/.test(name) || !Number.isSafeInteger(id))) {
+      if (options.strictCiphertext && (!/^(0|[1-9]\d*)$/.test(name) || !Number.isSafeInteger(id))) {
         throw new Error('EncryptedStore: unexpected plaintext backing entry refused');
       }
       if (Number.isInteger(id)) known.add(id);
     }
-    return new OpfsDirStore(dir, known, txCtor);
+    const store = new OpfsDirStore(dir, known, txCtor);
+    // The vault holds its writer lock while opening and the encrypted store
+    // serializes writes. Recover a first creation before enumerating blocks.
+    for (const id of staged) await store.recoverCreation(id, options);
+    return store;
   }
 
   keys(): Iterable<number> {
@@ -269,6 +282,30 @@ class OpfsDirStore implements Store, AsyncMap {
     }
   }
 
+  private async recoverCreation(id: number, options: Pick<EncryptedStoreMountOptions, 'getKey' | 'assertAccess'>): Promise<void> {
+    const stage = await this.dir.getFileHandle(`.new-${id}`);
+    const bytes = new Uint8Array(await (await stage.getFile()).arrayBuffer());
+    const current = await this.get(id);
+    if (!bytes.length) {
+      // Creating the staging handle itself exposes an empty file until close.
+      // The numbered destination cannot exist yet in this state.
+      if (current !== undefined) throw new Error('EncryptedStore: conflicting staged block creation');
+    } else {
+      await decryptBlob(bytes, await options.getKey());
+      options.assertAccess?.();
+      if (current?.length) {
+        if (current.length !== bytes.length || !current.every((byte, at) => byte === bytes[at])) {
+          throw new Error('EncryptedStore: conflicting staged block creation');
+        }
+      } else {
+        await this.write(await this.dir.getFileHandle(String(id), { create: true }), bytes);
+      }
+      this.known.add(id);
+    }
+    options.assertAccess?.();
+    await this.dir.removeEntry(`.new-${id}`);
+  }
+
   async set(id: number, data: Uint8Array, offset = 0): Promise<void> {
     let whole = data;
     if (offset !== 0) {
@@ -277,10 +314,34 @@ class OpfsDirStore implements Store, AsyncMap {
       whole.set(current);
       whole.set(data, offset);
     }
-    const handle = await this.dir.getFileHandle(String(id), { create: true });
+    if (this.known.has(id)) {
+      await this.write(await this.dir.getFileHandle(String(id)), whole);
+      return;
+    }
+    // getFileHandle(create) publishes an empty file immediately. Finish a
+    // recoverable ciphertext copy before exposing a new numbered block.
+    await this.create(id, whole);
+    this.known.add(id);
+  }
+
+  private async create(id: number, bytes: Uint8Array): Promise<void> {
+    const name = `.new-${id}`;
+    const stage = await this.dir.getFileHandle(name, { create: true }) as FileSystemFileHandle & {
+      move?: (name: string) => Promise<void>;
+    };
+    await this.write(stage, bytes);
+    if (typeof stage.move === 'function') {
+      try { await stage.move(String(id)); return; }
+      catch (error) { if ((error as DOMException)?.name !== 'NotSupportedError') throw error; }
+    }
+    await this.write(await this.dir.getFileHandle(String(id), { create: true }), bytes);
+    await this.dir.removeEntry(name);
+  }
+
+  private async write(handle: FileSystemFileHandle, bytes: Uint8Array): Promise<void> {
     const writable = await handle.createWritable();
     try {
-      await writable.write(whole as unknown as ArrayBufferView<ArrayBuffer>);
+      await writable.write(bytes as unknown as ArrayBufferView<ArrayBuffer>);
       await writable.close();
     } catch (error) {
       // Release the stream's backing-file lock without replacing a previous
@@ -288,7 +349,6 @@ class OpfsDirStore implements Store, AsyncMap {
       await writable.abort().catch(() => {});
       throw error;
     }
-    this.known.add(id);
   }
 
   async delete(id: number): Promise<void> {
@@ -367,7 +427,7 @@ export async function encryptedStoreMount(options: EncryptedStoreMountOptions): 
   let inner: Store;
   const backing = options.backing;
   if (backing.kind === 'opfs') {
-    inner = await OpfsDirStore.open(backing.dir, txCtor, options.strictCiphertext);
+    inner = await OpfsDirStore.open(backing.dir, txCtor, { ...options, assertAccess });
   } else if (backing.kind === 'store') {
     inner = backing.store;
   } else {

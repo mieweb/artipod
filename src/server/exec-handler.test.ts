@@ -61,12 +61,12 @@ describe('execInSession', () => {
   });
 
   it('rejects concurrent commands on one session with 429', async () => {
-    // Warm the session so both execs contend on the busy flag, not on the
-    // async session-creation path (fresh-host port of the app-suite test).
+    // Warm the session, then submit both requests before either acquisition resumes.
     await execInSession(host, 'carol', 'true');
-    const slow = execInSession(host, 'carol', 'for i in $(seq 1 2000); do echo $i > f.txt; done');
-    const second = await execInSession(host, 'carol', 'echo fast');
-    const first = await slow;
+    const [first, second] = await Promise.all([
+      execInSession(host, 'carol', 'echo first'),
+      execInSession(host, 'carol', 'echo second'),
+    ]);
     expect(first.status).toBe(200);
     expect(second.status).toBe(429);
   });

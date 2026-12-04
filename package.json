@@ -1,6 +1,6 @@
 {
   "name": "@artipod/core",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "bin": {
     "artipod": "dist/cli.js"
   },
@@ -137,6 +137,7 @@
   "author": "Medical Informatics Engineering, LLC",
   "license": "MIT",
   "devDependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.83",
     "@eslint/js": "^10.0.1",
     "@huggingface/transformers": "^4.2.0",
     "@types/diff": "^7.0.2",
@@ -159,6 +160,7 @@
     "vitest": "^4.1.11"
   },
   "peerDependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.83",
     "@zenfs/core": "2.5.7",
     "@zenfs/dom": "1.2.5",
     "diff": "^8.0.2",
@@ -168,6 +170,9 @@
     "just-bash": "3.4.2"
   },
   "peerDependenciesMeta": {
+    "@anthropic-ai/sandbox-runtime": {
+      "optional": true
+    },
     "dockerode": {
       "optional": true
     }

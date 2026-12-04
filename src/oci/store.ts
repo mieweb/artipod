@@ -42,7 +42,7 @@ export interface StoredRef {
 const refFileName = (ref: string) => `${encodeURIComponent(ref)}.json`;
 const missing = (error: unknown): boolean => (error as { code?: string })?.code === 'ENOENT';
 
-function parseSuperblock(raw: string): PodSuperblock {
+export function parseSuperblock(raw: string): PodSuperblock {
   const value: unknown = JSON.parse(raw);
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid pod superblock; saved metadata was preserved');
   const record = value as Partial<PodSuperblock>;

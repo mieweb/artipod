@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { configure, InMemory, fs as zfs, umount } from '@zenfs/core';
 import { sha256, verifyDigest, isDigest } from './digest.js';
 import { gunzip, isGzip } from './gzip.js';
-import { indexTar, whiteoutTarget, writeTar } from './tar.js';
+import { indexTar, tarPayloadBounds, whiteoutTarget, writeTar } from './tar.js';
 import { decryptBlob, encryptBlob, generateBlobKey, isEncryptedBlob } from './cipher.js';
 import { OciStore } from './store.js';
 import { makeTar, gzipBytes } from './test-fixtures.js';
@@ -34,6 +34,53 @@ describe('gzip', () => {
 });
 
 describe('tar indexer', () => {
+  // These are isolated numeric fields, independent of any archive loop.
+  const sizeField = (digits: string) => text(digits.padEnd(12, '\0'));
+
+  it('decodes padded octal and positive GNU binary sizes, including empty and non-aligned members', () => {
+    expect(tarPayloadBounds(sizeField(''), undefined, 0)).toEqual({ size: 0, paddedSize: 0 });
+    expect(tarPayloadBounds(sizeField(' 1001'), '', 1024)).toEqual({ size: 513, paddedSize: 1024 });
+    const binary = new Uint8Array(12);
+    binary[0] = 0x80;
+    binary[10] = 2;
+    expect(tarPayloadBounds(binary, undefined, 512)).toEqual({ size: 512, paddedSize: 512 });
+  });
+
+  it('rejects negative, non-octal and imprecise binary fields before applying an override', () => {
+    const negative = new Uint8Array(12).fill(0xff);
+    const oversized = new Uint8Array(12);
+    oversized[0] = 0x80;
+    oversized[5] = 0x20; // 2^53
+    for (const field of [sizeField('-1'), sizeField('18'), sizeField('7x'), sizeField('7\0x'), negative, oversized]) {
+      expect(() => tarPayloadBounds(field, '1', 512)).toThrow(/size/);
+    }
+  });
+
+  it('requires precise decimal PAX sizes and space for the whole padded payload', () => {
+    for (const value of ['-1', '1x', '2.0', '1e3', '9007199254740992']) {
+      expect(() => tarPayloadBounds(sizeField('0'), value, 1024)).toThrow(/PAX size/);
+    }
+    expect(tarPayloadBounds(sizeField('0'), '513', 1024)).toEqual({ size: 513, paddedSize: 1024 });
+    expect(() => tarPayloadBounds(sizeField('1001'), undefined, 512)).toThrow(/payload/);
+    expect(() => tarPayloadBounds(sizeField('0'), '513', 1023)).toThrow(/padding/);
+  });
+
+  it('rejects incomplete OCI tar headers in both indexing modes', () => {
+    const bytes = new TextEncoder().encode('opaque volume contents');
+    expect(() => indexTar(bytes)).toThrow('Truncated tar header');
+    expect(() => indexTar(bytes, { rejectUnsupportedTypes: true })).toThrow('Truncated tar header');
+  });
+
+  it.each([false, true])('keeps the next header aligned after an ordinary PAX size override (strict=%s)', strict => {
+    const tar = makeTar([
+      { path: 'PaxHeader', typeflag: 'x', content: '9 size=3\n' },
+      { path: 'one', headerSize: 0, content: 'abc' },
+      { path: 'two', content: 'next' },
+    ]);
+    const entries = indexTar(tar, { rejectUnsupportedTypes: strict });
+    expect(entries.map(entry => [entry.path, entry.size])).toEqual([['/one', 3], ['/two', 4]]);
+  });
+
   it('indexes files, dirs, symlinks, hardlinks with correct offsets', async () => {
     const tar = makeTar([
       { path: 'etc/', type: 'dir' },
@@ -97,6 +144,35 @@ describe('cipher (chunked AES-256-GCM)', () => {
     const tampered = encrypted.bytes.slice();
     tampered[tampered.length - 5] ^= 0xff;
     await expect(decryptBlob(tampered, key)).rejects.toThrow(/tampered|authentication/);
+  });
+
+  it('requires a complete authenticated chunk even for empty plaintext', async () => {
+    const key = await generateBlobKey();
+    const { bytes } = await encryptBlob(new Uint8Array(), key);
+    expect(await decryptBlob(bytes, key)).toHaveLength(0);
+    await expect(decryptBlob(bytes.subarray(0, -1), key)).rejects.toThrow('chunk table does not match');
+    const trailing = new Uint8Array(bytes.length + 1);
+    trailing.set(bytes);
+    await expect(decryptBlob(trailing, key)).rejects.toThrow('chunk table does not match');
+    await expect(encryptBlob(new Uint8Array(), key, 0)).rejects.toThrow('chunk size');
+  });
+
+  it('rejects a nonce count that disagrees with the declared plaintext and chunk sizes', async () => {
+    const key = await generateBlobKey();
+    const { bytes } = await encryptBlob(text('three'), key, 3);
+    const headerStart = 12; // APODENC1 followed by the uint32 header length
+    const headerLength = new DataView(bytes.buffer, bytes.byteOffset).getUint32(8);
+    const header = JSON.parse(new TextDecoder().decode(bytes.subarray(headerStart, headerStart + headerLength)));
+    for (const nonces of [header.nonces.slice(1), [...header.nonces, header.nonces[0]]]) {
+      const metadata = text(JSON.stringify({ ...header, nonces }));
+      const body = bytes.subarray(headerStart + headerLength);
+      const inconsistent = new Uint8Array(headerStart + metadata.length + body.length);
+      inconsistent.set(bytes.subarray(0, headerStart));
+      new DataView(inconsistent.buffer).setUint32(8, metadata.length);
+      inconsistent.set(metadata, headerStart);
+      inconsistent.set(body, headerStart + metadata.length);
+      await expect(decryptBlob(inconsistent, key)).rejects.toThrow('chunk table does not match');
+    }
   });
 });
 

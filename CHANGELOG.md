@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-03
+
+### Added
+
+- `artipod run --runtime srt` launches native host Bash on macOS and Linux.
+  Run a command with `-c` or start an interactive shell with `-it`. OCI refs
+  open as writable workspaces on verified protected storage. Native Python
+  and other installed system tools can read and modify those files.
+  See [native shell execution](docs/srt.md) for platform requirements.
+
 ### Changed
 
 - Node.js 22 or later is now required (`engines` `>=22.0.0`); Node 20 reached
@@ -17,6 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Node 26.13.0) and in Electron's Node 24.21, which reject its `Object.assign`
   through an ESM namespace prototype; 2.5.7 drops that assignment. Update
   consumer peer pins together with the Artipod dependency.
+
+### Fixed
+
+- Encrypted browser storage stages new OPFS blocks before publishing them.
+  After an interrupted first write, the next mount can recover a staged
+  ciphertext block and reopen the workspace.
 
 ### Removed
 

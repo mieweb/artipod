@@ -77,8 +77,8 @@ async function assertDirectoryIdentity(directory: string, expected: { dev: numbe
   }
 }
 
-/** Keep this mutex outside the captured root, including while its mode changes. */
-async function withWorkspaceLock<T>(workspacePath: string, operation: () => Promise<T>): Promise<T> {
+/** @internal Keep the shared metadata mutex outside the captured root, including while its mode changes. */
+export async function withWorkspaceLock<T>(workspacePath: string, operation: () => Promise<T>): Promise<T> {
   const uid = process.getuid?.();
   const user = uid === undefined ? createHash('sha256').update(os.homedir()).digest('hex') : String(uid);
   const directory = path.join(await fs.realpath(os.tmpdir()), `artipod-checkpoints-${user}`);

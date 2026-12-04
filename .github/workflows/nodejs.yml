@@ -66,6 +66,53 @@ jobs:
         name: codecov-umbrella
         fail_ci_if_error: false
 
+  native-srt:
+    name: Native SRT (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 22.x
+        cache: npm
+    - name: Install the Linux sandbox prerequisites
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends apparmor bubblewrap ripgrep socat
+        # Ubuntu restricts user namespaces. Authorize bubblewrap on this disposable
+        # runner if the distribution profile already present doesn't allow it.
+        if ! bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc /bin/true; then
+          cat > "$RUNNER_TEMP/artipod-bwrap.apparmor" <<'PROFILE'
+        abi <abi/4.0>,
+        include <tunables/global>
+        /usr/bin/bwrap flags=(unconfined) {
+          userns,
+        }
+        PROFILE
+          sudo apparmor_parser -r "$RUNNER_TEMP/artipod-bwrap.apparmor"
+          bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc /bin/true
+        fi
+        # SRT's Unix proxy sockets must fit in sockaddr_un.sun_path.
+        mountpoint=$(mktemp -d /tmp/as.XXXXXX)
+        sudo mount -t tmpfs -o "noswap,size=256m,mode=0700,uid=$(id -u),gid=$(id -g)" tmpfs "$mountpoint"
+        echo "ARTIPOD_SRT_TMPDIR=$mountpoint" >> "$GITHUB_ENV"
+    - run: npm ci
+    - name: Run native shell, OCI, storage, and checkpoint tests
+      run: |
+        npx --no-install vitest run src/native/image.test.ts src/native/volume.test.ts src/native/mount-path.test.ts
+        node --test --test-concurrency=1 test/srt-runner.test.js test/srt-cli.test.js
+    - name: Unmount the Linux test filesystem
+      if: always() && runner.os == 'Linux' && env.ARTIPOD_SRT_TMPDIR != ''
+      run: sudo umount "$ARTIPOD_SRT_TMPDIR"
+
   spa-app:
     runs-on: ubuntu-latest
     defaults:
@@ -86,6 +133,9 @@ jobs:
       working-directory: .
 
     - name: Install dependencies
+      # Browser builds use the bundled CPU/WebAssembly runtimes.
+      env:
+        ONNXRUNTIME_NODE_INSTALL: skip
       run: npm ci
 
     - name: Lint
@@ -119,6 +169,8 @@ jobs:
           examples/artipod-spa/package-lock.json
 
     - name: Install core and SPA dependencies
+      env:
+        ONNXRUNTIME_NODE_INSTALL: skip
       run: |
         npm ci
         npm ci --prefix examples/artipod-spa
