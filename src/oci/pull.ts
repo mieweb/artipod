@@ -167,6 +167,8 @@ export async function loadImageLayers(
   store: OciStore,
   manifestDigest: Digest,
   signal?: AbortSignal,
+  /** Rebuild from the tar when the caller needs information absent from v1 indexes. */
+  indexLayer?: (tar: Uint8Array) => LayerEntry[],
 ): Promise<{ diffIds: Digest[]; layers: LayerEntry[][]; layerBytes: Uint8Array[] }> {
   const decoder = new TextDecoder();
   signal?.throwIfAborted();
@@ -180,9 +182,10 @@ export async function loadImageLayers(
   const layerBytes: Uint8Array[] = [];
   for (const diffId of diffIds) {
     signal?.throwIfAborted();
-    layers.push((await store.getLayerIndex(diffId)).entries);
+    const tar = await store.getUncompressed(diffId);
     signal?.throwIfAborted();
-    layerBytes.push(await store.getUncompressed(diffId));
+    layers.push(indexLayer ? indexLayer(tar) : (await store.getLayerIndex(diffId)).entries);
+    layerBytes.push(tar);
   }
   signal?.throwIfAborted();
   return { diffIds, layers, layerBytes };

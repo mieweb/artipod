@@ -43,6 +43,8 @@ On Linux, `--rm` uses `/dev/shm` by default. If `/dev/shm` allows swapping, set 
 
 Artipod verifies the backing filesystem before writing image layers, extracted files, or shell scratch data. It materializes the merged OCI view as an ordinary writable file tree on that backing. Work in the tree leaves the source OCI ref intact. A registry pull made for SRT uses a private protected cache for the session. The CLI reads existing refs from the shared OCI store.
 
+Native image loading supports regular files, directories, symbolic links and hardlinks. If a layer contains a device, FIFO or other unsupported entry, Artipod reports the entry and stops before creating the workspace files.
+
 Storage protection comes from the host filesystem or encrypted image. Authorized host processes can see unlocked workspace files. Managed ZenFS records and broker key leases follow the separate Artipod storage API. Terminal output, preexisting input files, and exports follow the storage policy of their destinations.
 
 The shell receives a restricted environment and can read approved system runtime paths. Workspace and scratch paths are writable. The policy denies network destinations and access to the pod's administrative metadata. Artipod closes the SRT session on exit and signals its process group. Linux also isolates descendants in a PID namespace. On macOS, a process that detaches into another session can outlive Bash. An ephemeral encrypted image is forcibly detached on normal cleanup. A kept workspace remains mounted and such a process can retain its sandboxed access. Use the macOS backend for supervised local jobs with that lifecycle in mind.

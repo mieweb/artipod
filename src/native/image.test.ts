@@ -151,6 +151,35 @@ describe('native OCI image', () => {
     expect(await fs.readFile(join(root, 'a'), 'utf8')).toBe('replacement');
   });
 
+  it.each([['character device', '3'], ['block device', '4'], ['FIFO', '6'], ['unknown type', 'Z']])(
+    'rejects an upper %s replacement even when the cached layer index omits it',
+    async (_type, typeflag) => {
+      const digest = await image([{ path: 'record', content: 'obsolete' }], [{ path: 'record', typeflag }]);
+      await expect(materializeNativeImage(store, digest, root, '/')).rejects.toThrow(/Unsupported tar entry.*\/record/);
+      expect(await fs.readdir(root)).toEqual([]);
+    },
+  );
+
+  it('rejects a PAX sparse replacement that records the original name separately', async () => {
+    const digest = await image([{ path: 'record', content: 'obsolete' }], [
+      { path: 'PaxHeader', typeflag: 'x', content: '26 GNU.sparse.name=record\n' },
+      { path: 'GNUSparseFile.0/record' },
+    ]);
+    await expect(materializeNativeImage(store, digest, root, '/')).rejects.toThrow(/Unsupported sparse tar entry/);
+    expect(await fs.readdir(root)).toEqual([]);
+  });
+
+  it('honors the PAX payload size when locating the next replacement header', async () => {
+    const digest = await image([{ path: 'record', content: 'old' }], [
+      { path: 'PaxHeader', typeflag: 'x', content: '12 size=512\n' },
+      { path: 'padding', headerSize: 0, content: '\0'.repeat(512) },
+      { path: 'record', content: 'new' },
+    ]);
+    await materializeNativeImage(store, digest, root, '/');
+    expect((await fs.stat(join(root, 'padding'))).size).toBe(512);
+    expect(await fs.readFile(join(root, 'record'), 'utf8')).toBe('new');
+  });
+
   it.each(['file', 'symlink', 'hardlink'] as const)('keeps lower descendants deleted after an intermediate %s is replaced by a directory', async type => {
     const digest = await image([
       { path: 'a/b/old', content: 'lower inode' },

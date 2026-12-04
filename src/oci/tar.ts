@@ -90,7 +90,7 @@ const isZeroBlock = (bytes: Uint8Array, offset: number): boolean => {
 };
 
 /** Parse an uncompressed tar into layer entries (offsets into `bytes`). */
-export function indexTar(bytes: Uint8Array): LayerEntry[] {
+export function indexTar(bytes: Uint8Array, options?: { rejectUnsupportedTypes?: boolean }): LayerEntry[] {
   const entries: LayerEntry[] = [];
   let offset = 0;
   let paxOverrides: Record<string, string> | null = null;
@@ -112,7 +112,7 @@ export function indexTar(bytes: Uint8Array): LayerEntry[] {
 
     const dataOffset = offset + BLOCK;
     const dataEnd = dataOffset + size;
-    const nextOffset = dataOffset + Math.ceil(size / BLOCK) * BLOCK;
+    let nextOffset = dataOffset + Math.ceil(size / BLOCK) * BLOCK;
 
     switch (typeflag) {
       case 'x': // PAX per-file
@@ -134,6 +134,21 @@ export function indexTar(bytes: Uint8Array): LayerEntry[] {
         const realSize = pax.size !== undefined ? parseInt(pax.size, 10) : size;
         const path = normalizeTarPath(name);
 
+        if (options?.rejectUnsupportedTypes) {
+          if (path === '/' && typeflag !== '5') throw new Error('Unsupported tar entry at image root');
+          if (Object.keys(pax).some(key => key === 'GNU.sparse' || key.startsWith('GNU.sparse.')) ||
+              pax['SCHILY.realsize'] !== undefined || pax['SCHILY.filetype'] === 'sparse' || pax['SUN.holesdata'] !== undefined) {
+            throw new Error(`Unsupported sparse tar entry in image layer: ${path}`);
+          }
+          // PAX size overrides the ustar field for the member's payload and
+          // therefore determines where its following header begins.
+          if (pax.size !== undefined) {
+            if (!/^\d+$/.test(pax.size) || !Number.isSafeInteger(realSize) || realSize > bytes.length - dataOffset) {
+              throw new Error(`Invalid PAX size in image layer: ${path}`);
+            }
+            nextOffset = dataOffset + Math.ceil(realSize / BLOCK) * BLOCK;
+          }
+        }
         if (path !== '/') {
           if (typeflag === '5') {
             entries.push({ path, type: 'dir', size: 0, offset: dataOffset, mode, mtimeMs });
@@ -151,8 +166,10 @@ export function indexTar(bytes: Uint8Array): LayerEntry[] {
             });
           } else if (typeflag === '0' || typeflag === '' || typeflag === '\0' || typeflag === '7') {
             entries.push({ path, type: 'file', size: realSize, offset: dataOffset, mode, mtimeMs });
+          } else if (options?.rejectUnsupportedTypes) {
+            throw new Error(`Unsupported tar entry in image layer: ${path} (type ${typeflag})`);
           }
-          // char/block devices and fifos are dropped: not representable in pods
+          // The v1 index omits char/block devices and fifos, which pods cannot represent.
         }
         paxOverrides = null;
         gnuLongName = null;

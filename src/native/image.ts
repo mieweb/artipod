@@ -4,7 +4,7 @@ import type { Digest } from '../oci/digest.js';
 import { createNativeWorkspaceFs } from '../oci/node-workspace.js';
 import { loadImageLayers, type ImageManifest } from '../oci/pull.js';
 import type { OciStore } from '../oci/store.js';
-import { whiteoutTarget, type LayerEntry } from '../oci/tar.js';
+import { indexTar, whiteoutTarget, type LayerEntry } from '../oci/tar.js';
 
 type ImageEntry = LayerEntry & { layer: number; source?: ImageEntry };
 
@@ -115,7 +115,9 @@ export async function materializeNativeImage(store: OciStore, digest: Digest, ro
   const existing = await fs.readdir(root, { withFileTypes: true });
   if (existing.some(entry => entry.name !== '.artipod' || !entry.isDirectory())) throw new Error('Native image requires a fresh workspace');
   const manifest = JSON.parse(new TextDecoder().decode(await store.getBlob(digest))) as ImageManifest;
-  const { layers, layerBytes } = await loadImageLayers(store, digest, signal);
+  // v1 indexes omit special nodes. Reject them from the actual tar before
+  // merging layers, so an unsupported replacement cannot reveal an old file.
+  const { layers, layerBytes } = await loadImageLayers(store, digest, signal, tar => indexTar(tar, { rejectUnsupportedTypes: true }));
   signal?.throwIfAborted();
   if (!Array.isArray(manifest.layers) || manifest.layers.length !== layers.length) {
     throw new Error('Image layer count does not match its config');
