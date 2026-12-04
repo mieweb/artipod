@@ -8,6 +8,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import { configure, fs, InMemory } from '@zenfs/core';
+import { createZenFsPod } from '@artipod/core';
 import { createNativePodShell } from '@artipod/core/native';
 import { createSandbox } from '@artipod/core/sandbox';
 import { createSandboxTools } from '@artipod/core/agent';
@@ -77,6 +78,24 @@ test('timeout does not reconcile unconfirmed changes', { skip: !linux }, async t
   await assert.rejects(shell.exec('printf unfinished > partial.txt; sleep 20'), { name: 'TimeoutError' });
   await assert.rejects(base.zfs.promises.stat('/partial.txt'));
   assert.deepEqual(await readdir(working), []);
+});
+
+test('pod observers see reconciled native edits at the live command boundary', { skip: !linux }, async t => {
+  const working = await checkedRoot(t);
+  const pod = await createZenFsPod({
+    mounts: [{ name: 'root', path: '/', mode: 'rw', source: { kind: 'backend', backend: 'memory' } }],
+  });
+  t.after(() => pod.dispose());
+  await pod.zfs.promises.mkdir('/project');
+  const shell = createNativePodShell(pod.createSandbox({ confineTo: '/project' }), { root: working });
+  t.after(() => shell.dispose());
+  const observed = [];
+  pod.events.on('fs:changed', event => {
+    observed.push([event.origin, pod.zfs.existsSync('/project/output')]);
+  });
+  assert.equal((await shell.exec('touch output; exit 7')).exitCode, 7);
+  await shell.exec('true', { transient: true });
+  assert.deepEqual(observed, [['exec', true]]);
 });
 
 async function waitFor(check) {
