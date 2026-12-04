@@ -133,6 +133,9 @@ jobs:
       working-directory: .
 
     - name: Install dependencies
+      # Browser builds use the bundled CPU/WebAssembly runtimes.
+      env:
+        ONNXRUNTIME_NODE_INSTALL: skip
       run: npm ci
 
     - name: Lint
@@ -166,6 +169,8 @@ jobs:
           examples/artipod-spa/package-lock.json
 
     - name: Install core and SPA dependencies
+      env:
+        ONNXRUNTIME_NODE_INSTALL: skip
       run: |
         npm ci
         npm ci --prefix examples/artipod-spa
