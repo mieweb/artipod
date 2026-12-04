@@ -93,8 +93,10 @@ test('pod observers see reconciled native edits at the live command boundary', {
   pod.events.on('fs:changed', event => {
     observed.push([event.origin, pod.zfs.existsSync('/project/output')]);
   });
-  assert.equal((await shell.exec('touch output; exit 7')).exitCode, 7);
-  await shell.exec('true', { transient: true });
+  assert.equal((await shell.exec('printf result > output; chmod 000 output; exit 7')).exitCode, 7);
+  assert.equal(pod.zfs.statSync('/project/output').mode & 0o777, 0);
+  const reopened = await shell.exec('chmod 400 output && cat output', { transient: true });
+  assert.equal(reopened.stdout, 'result');
   assert.deepEqual(observed, [['exec', true]]);
 });
 
