@@ -24,6 +24,20 @@ it('decodes pathname escapes exactly once', () => {
   expect(linuxFilesystemPath('/space mount/note', mounts)).toEqual({ device: '8:3', path: String.raw`/a b\040/note` });
 });
 
+it('resolves ordinary paths on hosts with namespace-handle mounts', () => {
+  const mounts = [
+    row(10, 1, '8:1', '/', '/'),
+    '11 10 0:4 net:[4026531840] /run/docker/netns/default rw - nsfs nsfs rw',
+    '12 10 0:5 / /proc rw - proc proc rw',
+  ].join('\n');
+  for (const id of [undefined, '12']) {
+    expect(linuxFilesystemPath('/proc/42/status', mounts, id)).toEqual({ device: '0:5', path: '/42/status' });
+  }
+  for (const id of [undefined, '11']) {
+    expect(() => linuxFilesystemPath('/run/docker/netns/default', mounts, id)).toThrow(/selected Linux mount/);
+  }
+});
+
 it('uses the open file mount ID to choose the visible mount when an overmount hides a child', () => {
   const mounts = [
     row(10, 1, '8:1', '/', '/'),

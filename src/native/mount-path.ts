@@ -18,14 +18,12 @@ export function linuxFilesystemPath(path: string, mounts: string, mountId?: stri
   if (!path.startsWith('/') || path.includes('\0') || path !== posix.normalize(path) || (path.length > 1 && path.endsWith('/'))) {
     throw new Error('Expected a canonical absolute Linux pathname');
   }
-  let chosen: { mount: string; location: FilesystemPath } | undefined;
+  let chosen: { mount: string; rootField: string; device: string } | undefined;
   const ancestors = new Set<string>();
   for (const line of mounts.trimEnd().split('\n')) {
     const [id, , device, rootField, mountField] = line.split(' ');
-    if (!/^\d+$/.test(id) || !/^\d+:\d+$/.test(device) || !rootField?.startsWith('/') || !mountField?.startsWith('/')) {
-      throw new Error('Cannot verify Linux mountinfo pathname');
-    }
     if (mountId !== undefined && id !== mountId) continue;
+    if (!/^\d+$/.test(id) || !mountField?.startsWith('/')) throw new Error('Cannot verify Linux mountinfo mount point');
     const mount = mountPath(mountField);
     if (mount !== '/' && path !== mount && !path.startsWith(mount + '/')) continue;
     if (ancestors.has(mount) || (mountId !== undefined && chosen)) {
@@ -33,11 +31,16 @@ export function linuxFilesystemPath(path: string, mounts: string, mountId?: stri
     }
     ancestors.add(mount);
     if (!chosen || mount.length > chosen.mount.length) {
-      chosen = { mount, location: { device, path: posix.join(mountPath(rootField), posix.relative(mount, path)) } };
+      chosen = { mount, rootField, device };
     }
   }
   if (!chosen) throw new Error('Cannot match pathname to its Linux mount');
-  return chosen.location;
+  // Namespace handles (nsfs) have roots such as net:[4026531840]. They
+  // can coexist with ordinary mounts, but have no filesystem pathname.
+  if (!chosen.rootField?.startsWith('/') || !/^\d+:\d+$/.test(chosen.device)) {
+    throw new Error('Cannot verify filesystem location of selected Linux mount');
+  }
+  return { device: chosen.device, path: posix.join(mountPath(chosen.rootField), posix.relative(chosen.mount, path)) };
 }
 
 /** Use the kernel's mount ID when overmounts hide longer textual path matches. */
