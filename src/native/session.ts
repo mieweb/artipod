@@ -1,14 +1,14 @@
 /** Host-side orchestration for `artipod run --runtime srt`. */
-import { lstat, mkdir, mkdtemp, opendir, readFile, readdir, realpath, rename, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, opendir, readFile, readdir, realpath, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, parse, resolve } from 'node:path';
-import { assertSafeCheckpointMetadata } from '../checkpoint-workspace.js';
+import { assertSafeCheckpointMetadata, withWorkspaceLock } from '../checkpoint-workspace.js';
 import { OciLayoutPodStore } from '../manager/pod-store.js';
 import { storeTransport } from '../manager/sync.js';
 import { nodePodFs } from '../nodePodFs.js';
 import { createNativeWorkspaceFs } from '../oci/node-workspace.js';
 import { pullImage } from '../oci/pull.js';
-import { newSuperblock, OciStore, SUPERBLOCK_PATH } from '../oci/store.js';
+import { newSuperblock, OciStore, parseSuperblock, SUPERBLOCK_PATH } from '../oci/store.js';
 import { DirectRegistryTransport, formatImageRef, parseImageRef } from '../oci/transport.js';
 import { materializeNativeImage } from './image.js';
 import { requireSrt, runSrtShell } from './runner.js';
@@ -98,6 +98,25 @@ async function discardUnusedPod(work: string, identity: { dev: number; ino: numb
   }
 }
 
+/** Publish a complete marker on the same volume, coordinated with native checkpoints. */
+async function touchResumedPod(root: string): Promise<void> {
+  await withWorkspaceLock(root, async () => {
+    const path = join(root, SUPERBLOCK_PATH);
+    const marker = parseSuperblock(await readFile(path, 'utf8'));
+    if (marker.podId !== basename(root)) throw new Error('SRT: invalid kept pod identity');
+    const temporary = await mkdtemp(join(dirname(path), 'resume-'));
+    try {
+      const replacement = join(temporary, 'superblock.json');
+      const mode = (await lstat(path)).mode & 0o777;
+      await writeFile(replacement, JSON.stringify({ ...marker, updatedAt: new Date().toISOString() }, null, 2), { mode });
+      await chmod(replacement, mode);
+      await rename(replacement, path);
+    } finally {
+      await removeSessionTree(temporary);
+    }
+  });
+}
+
 export async function runNativePod(args: NativeRunArgs, resumed: string | null): Promise<number> {
   if (process.platform !== 'darwin' && process.platform !== 'linux') throw new Error('SRT requires macOS or Linux');
   if (args.bases.length || args.volumes.length) throw new Error('SRT runs a single workspace. Use artipod import and run the resulting ref, or use --dir for an existing protected workspace.');
@@ -117,10 +136,7 @@ export async function runNativePod(args: NativeRunArgs, resumed: string | null):
     const existing = args.dir ?? resumed;
     const root = existing ? await realpath(existing) : undefined;
     if (root) await checkExistingWorkspace(root);
-    if (resumed) {
-      const marker = await readFile(join(resumed, SUPERBLOCK_PATH), 'utf8');
-      if (JSON.parse(marker).podId !== basename(resumed)) throw new Error('SRT: invalid kept pod identity');
-    }
+    if (root && resumed) await touchResumedPod(root);
     const parent = args.rm || root ? undefined : await protectedParent(resolve(args.podsRoot));
     const volume = parent ? undefined : await createProtectedVolume();
     const stage = parent ? await mkdtemp(join(parent, '.artipod-srt-')) : volume!.root;

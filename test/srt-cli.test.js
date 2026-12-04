@@ -57,17 +57,28 @@ test('an imported OCI ref runs host Python, resumes by ID, and restores host and
   assert.equal(await fs.readFile(join(pod, 'count.txt'), 'utf8'), '2');
   const workspace = await ArtipodWorkspace.open({ workspacePath: pod, storePath: join(volume.root, 'checkpoints') });
   const snapshot = await workspace.create();
+  const marker = join(pod, '.artipod', 'superblock.json');
+  const beforeResume = JSON.parse(await fs.readFile(marker, 'utf8'));
+  const second = cli(['run', '--runtime', 'srt', '-c', 'echo keep > note.txt'], env);
+  const secondId = second.stderr.match(/SRT pod ([0-9a-f]{16}) /)?.[1];
+  assert.ok(secondId);
+  const listedIds = () => Array.from(cli(['pods'], env).stdout.matchAll(/^([0-9a-f]{16})\s/gm), row => row[1]);
+  assert.deepEqual(listedIds(), [secondId, podId]);
 
   await fs.appendFile(join(pod, 'data.csv'), 'Carol,host edit\n');
   const resumed = cli(['run', '--runtime', 'srt', '-it', podId.slice(0, 8)], env, { input: command + '\nexit\n' });
   assert.equal(resumed.stdout.trim(), '3');
+  const afterResume = JSON.parse(await fs.readFile(marker, 'utf8'));
+  assert.ok(Date.parse(afterResume.updatedAt) > Date.parse(beforeResume.updatedAt), 'resuming a kept pod advances LAST USED');
+  assert.deepEqual(afterResume, { ...beforeResume, updatedAt: afterResume.updatedAt });
+  assert.deepEqual(listedIds(), [podId, secondId]);
   assert.equal(await fs.readFile(join(pod, 'count.txt'), 'utf8'), '3');
   assert.equal(await fs.readFile(join(source, 'data.csv'), 'utf8'), csv);
 
   await workspace.restore(snapshot.checkpointId);
   assert.equal(await fs.readFile(join(pod, 'data.csv'), 'utf8'), csv);
   assert.equal(cli(['run', '--runtime', 'srt', '--dir', pod, '-c', 'cat count.txt'], env).stdout, '2');
-  assert.deepEqual(await fs.readdir(env.ARTIPOD_PODS), [podId]);
+  assert.deepEqual((await fs.readdir(env.ARTIPOD_PODS)).sort(), [podId, secondId].sort());
 });
 
 test('unsupported native mounts fail before creating a pod', async t => {
