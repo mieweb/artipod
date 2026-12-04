@@ -50,6 +50,7 @@ export async function encryptBlob(
   key: CryptoKey,
   chunkSize = DEFAULT_CHUNK_SIZE,
 ): Promise<EncryptedBlob> {
+  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) throw new Error('Invalid encrypted blob chunk size');
   const chunks: Uint8Array[] = [];
   const nonces: string[] = [];
   for (let offset = 0; offset < plaintext.length || offset === 0; offset += chunkSize) {
@@ -101,13 +102,26 @@ export async function decryptBlob(
   expectedPlaintextDigest?: Digest,
 ): Promise<Uint8Array> {
   if (!isEncryptedBlob(bytes)) throw new Error('Not an artipod encrypted blob (bad magic)');
-  const headerLength = new DataView(bytes.buffer, bytes.byteOffset).getUint32(MAGIC.length, false);
   const headerStart = MAGIC.length + 4;
+  if (bytes.length < headerStart) throw new Error('Truncated encrypted blob header');
+  const headerLength = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(MAGIC.length, false);
+  if (headerLength > bytes.length - headerStart) throw new Error('Truncated encrypted blob header');
   const header = JSON.parse(
     new TextDecoder().decode(bytes.subarray(headerStart, headerStart + headerLength)),
   ) as ChunkedCipherHeader;
-  if (header.formatVersion !== 1 || header.cipher !== 'aes-256-gcm') {
+  if (header?.formatVersion !== 1 || header.cipher !== 'aes-256-gcm') {
     throw new Error('Unsupported encrypted blob format');
+  }
+  if (!Number.isSafeInteger(header.chunkSize) || header.chunkSize <= 0 ||
+      !Number.isSafeInteger(header.plaintextSize) || header.plaintextSize < 0 || !Array.isArray(header.nonces)) {
+    throw new Error('Invalid encrypted blob chunk table');
+  }
+  // Even an empty plaintext has one authenticated chunk. Validate the entire
+  // table against the actual body before allocating or returning any plaintext.
+  const count = Math.max(1, Math.ceil(header.plaintextSize / header.chunkSize));
+  const bodyLength = bytes.length - headerStart - headerLength;
+  if (header.nonces.length !== count || bodyLength !== header.plaintextSize + count * GCM_TAG_BYTES) {
+    throw new Error('Encrypted blob chunk table does not match its body');
   }
 
   const out = new Uint8Array(header.plaintextSize);

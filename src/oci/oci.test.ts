@@ -98,6 +98,35 @@ describe('cipher (chunked AES-256-GCM)', () => {
     tampered[tampered.length - 5] ^= 0xff;
     await expect(decryptBlob(tampered, key)).rejects.toThrow(/tampered|authentication/);
   });
+
+  it('requires a complete authenticated chunk even for empty plaintext', async () => {
+    const key = await generateBlobKey();
+    const { bytes } = await encryptBlob(new Uint8Array(), key);
+    expect(await decryptBlob(bytes, key)).toHaveLength(0);
+    await expect(decryptBlob(bytes.subarray(0, -1), key)).rejects.toThrow('chunk table does not match');
+    const trailing = new Uint8Array(bytes.length + 1);
+    trailing.set(bytes);
+    await expect(decryptBlob(trailing, key)).rejects.toThrow('chunk table does not match');
+    await expect(encryptBlob(new Uint8Array(), key, 0)).rejects.toThrow('chunk size');
+  });
+
+  it('rejects a nonce count that disagrees with the declared plaintext and chunk sizes', async () => {
+    const key = await generateBlobKey();
+    const { bytes } = await encryptBlob(text('three'), key, 3);
+    const headerStart = 12; // APODENC1 followed by the uint32 header length
+    const headerLength = new DataView(bytes.buffer, bytes.byteOffset).getUint32(8);
+    const header = JSON.parse(new TextDecoder().decode(bytes.subarray(headerStart, headerStart + headerLength)));
+    for (const nonces of [header.nonces.slice(1), [...header.nonces, header.nonces[0]]]) {
+      const metadata = text(JSON.stringify({ ...header, nonces }));
+      const body = bytes.subarray(headerStart + headerLength);
+      const inconsistent = new Uint8Array(headerStart + metadata.length + body.length);
+      inconsistent.set(bytes.subarray(0, headerStart));
+      new DataView(inconsistent.buffer).setUint32(8, metadata.length);
+      inconsistent.set(metadata, headerStart);
+      inconsistent.set(body, headerStart + metadata.length);
+      await expect(decryptBlob(inconsistent, key)).rejects.toThrow('chunk table does not match');
+    }
+  });
 });
 
 describe('OciStore', () => {

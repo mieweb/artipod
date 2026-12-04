@@ -23,6 +23,8 @@ class TestOpfsDirectory {
   aborts = 0;
   writeGate?: Promise<void>;
   writeStarted?: () => void;
+  beforeWrite?: (name: string) => void;
+  move?: (from: string, to: string) => void;
 
   async *keys(): AsyncIterable<string> { yield* this.files.keys(); }
 
@@ -32,6 +34,7 @@ class TestOpfsDirectory {
       this.files.set(name, new Uint8Array());
     }
     return {
+      move: this.move && ((to: string) => this.move!(name, to)),
       getFile: async () => {
         if (this.readError) throw this.readError;
         return { arrayBuffer: async () => this.files.get(name)!.slice().buffer };
@@ -40,6 +43,7 @@ class TestOpfsDirectory {
         let pending = new Uint8Array();
         return {
           write: async (bytes: Uint8Array) => {
+            this.beforeWrite?.(name);
             pending = bytes.slice();
             this.writes.push(pending);
             this.writeStarted?.();
@@ -200,6 +204,87 @@ describe('encryptedStoreMount', () => {
       backing: { kind: 'opfs', dir: dir.handle }, getKey: generateBlobKey, strictCiphertext: true,
     })).rejects.toThrow('unexpected plaintext backing entry refused');
     expect(dir.writes).toHaveLength(0);
+  });
+
+  it.each(['staging', 'moving', 'publishing', 'cleanup'] as const)('reopens saved OPFS data after first block creation stops during %s', async stop => {
+    const key = await generateBlobKey();
+    const dir = new TestOpfsDirectory();
+    const open = () => encryptedStoreMount({ backing: { kind: 'opfs', dir: dir.handle }, getKey: () => key, strictCiphertext: true });
+    const enc = await open();
+    await zfs.promises.mkdir('/enc');
+    mount('/enc', enc);
+    await zfs.promises.writeFile('/enc/saved', MARKER);
+    await enc.flush();
+    const saved = new Set(dir.files.keys());
+    const interrupted = new Error('interrupted OPFS creation');
+    dir.beforeWrite = name => {
+      if ((stop === 'staging' && name.startsWith('.new-')) ||
+          (stop === 'publishing' && !name.startsWith('.new-') && !saved.has(name))) throw interrupted;
+    };
+    if (stop === 'moving') dir.move = () => { throw interrupted; };
+    if (stop === 'cleanup') dir.deleteError = interrupted;
+    zfs.writeFileSync('/enc/new', 'new data');
+    await expect(enc.flush()).rejects.toThrow(interrupted.message);
+    const stage = [...dir.files.keys()].find(name => name.startsWith('.new-'))!;
+    expect(stage).toBeDefined();
+    const number = stage.slice('.new-'.length);
+    const staged = dir.files.get(stage)!;
+    if (stop === 'staging') {
+      expect(staged).toHaveLength(0);
+      expect(dir.files.has(number)).toBe(false);
+    } else {
+      expect(isEncryptedBlob(staged)).toBe(true);
+      if (stop === 'moving') expect(dir.files.has(number)).toBe(false);
+      else if (stop === 'publishing') expect(dir.files.get(number)).toHaveLength(0);
+      else expect(dir.files.get(number)).toEqual(staged);
+    }
+    umount('/enc');
+    dir.beforeWrite = undefined;
+    dir.deleteError = undefined;
+    dir.move = undefined;
+    mount('/enc', await open());
+    expect(await zfs.promises.readFile('/enc/saved', 'utf8')).toBe(MARKER);
+    expect(dir.files.has(stage)).toBe(false);
+    if (stop !== 'staging') expect(dir.files.get(number)).toEqual(staged);
+  });
+
+  it('preserves conflicting, unauthenticated, and unjournaled damaged blocks on reopen', async () => {
+    const key = await generateBlobKey();
+    const dir = new TestOpfsDirectory();
+    const open = () => encryptedStoreMount({ backing: { kind: 'opfs', dir: dir.handle }, getKey: () => key, strictCiphertext: true });
+    await open();
+    const [id, original] = [...dir.files][0];
+    const stage = `.new-${id}`;
+    const tampered = original.slice();
+    tampered[tampered.length - 1] ^= 1;
+    dir.files.set(stage, tampered);
+    await expect(open()).rejects.toThrow('failed authentication');
+    expect(dir.files.get(id)).toBe(original);
+    expect(dir.files.get(stage)).toBe(tampered);
+    dir.files.set(stage, original);
+    dir.files.set(id, tampered);
+    await expect(open()).rejects.toThrow('conflicting staged block');
+    expect(dir.files.get(id)).toBe(tampered);
+    expect(dir.files.get(stage)).toBe(original);
+    dir.files.delete(stage);
+    dir.files.set(id, new Uint8Array());
+    await expect(open()).rejects.toThrow('plaintext backing block refused');
+    expect(dir.files.get(id)).toHaveLength(0);
+  });
+
+  it.each([true, false])('publishes new blocks with optional OPFS move support (%s)', async supported => {
+    const key = await generateBlobKey();
+    const dir = new TestOpfsDirectory();
+    dir.move = vi.fn((from, to) => {
+      if (!supported) throw new DOMException('unsupported move', 'NotSupportedError');
+      dir.files.set(to, dir.files.get(from)!);
+      dir.files.delete(from);
+    });
+    const open = () => encryptedStoreMount({ backing: { kind: 'opfs', dir: dir.handle }, getKey: () => key, strictCiphertext: true });
+    await open();
+    expect(dir.move).toHaveBeenCalled();
+    expect([...dir.files.keys()].every(name => /^\d+$/.test(name))).toBe(true);
+    await open();
   });
 
   it('checks live access before cached content, metadata, existing handles and writes', async () => {

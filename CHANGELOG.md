@@ -28,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through an ESM namespace prototype; 2.5.7 drops that assignment. Update
   consumer peer pins together with the Artipod dependency.
 
+### Fixed
+
+- Encrypted browser storage stages new OPFS blocks before publishing them.
+  After an interrupted first write, the next mount can recover a staged
+  ciphertext block and reopen the workspace.
+
 ### Removed
 
 - The VS Code extension no longer patches the copied `@zenfs/core`: the
