@@ -16,6 +16,8 @@ The second invocation discards its workspace after exit. The third prints a pod 
 
 To work directly in an existing protected directory, use `artipod run -it --runtime srt --dir ./report`. A host editor can change the same files while the session runs. The CLI checks the existing tree before granting access. Use a dedicated directory without nested mounts, special files, external hardlinks, or linked Artipod metadata. Only the existing directory or one OCI ref can be selected for a session. Import folders into a ref before using them with SRT.
 
+Keep the workspace and scratch directory separate from the Artipod, Node.js and system runtime installations. The CLI checks for overlap before granting write access. For example, if you install Artipod in a project, pass its `./report` data directory as the workspace. Choose a directory whose contents the host treats as pod data. Host programs you run later can execute any scripts or configuration you choose to load from that directory.
+
 Native shell commands return their exit codes. The Artipod verbs available inside `just-bash` belong to that interpreter. Use the host CLI for pod management and the native workspace checkpoint API for capture and restore. See [workspace checkpoints](../CHECKPOINTS.md).
 
 In an interactive session, Ctrl+C interrupts the foreground command and returns to Bash. On macOS, Bash uses basic terminal line input and disables the `fg` and `bg` job-control commands. Linux uses `/usr/bin/script` from util-linux for the interactive terminal.

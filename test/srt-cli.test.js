@@ -90,6 +90,38 @@ test('unsupported native mounts fail before creating a pod', async t => {
   assert.deepEqual(await fs.readdir(base), []);
 });
 
+test('SRT refuses writable paths overlapping the loaded CLI and runtime installations before launch', async t => {
+  const { assertSrtWritablePath } = await import('../dist/native/runner.js');
+  const { assertSrtSessionPaths } = await import('../dist/native/writable-path.js');
+  const fixture = await fs.mkdtemp(join(await fs.realpath(tmpdir()), 'artipod-srt-path-'));
+  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  const root = await fs.realpath(repo);
+  const native = join(root, 'dist', 'native');
+  const sdk = dirname(fileURLToPath(import.meta.resolve('@anthropic-ai/sandbox-runtime')));
+  const alias = join(fixture, 'installed');
+  const sibling = join(fixture, 'installed-sibling');
+  await fs.symlink(root, alias, 'dir');
+  await fs.mkdir(sibling);
+  const protectedPaths = [dirname(root), root, native, sdk, dirname(await fs.realpath(process.execPath)), join(alias, 'dist')];
+  const caseAlias = join(root, 'DIST', 'NATIVE');
+  if (await fs.stat(caseAlias).then(stat => stat.isDirectory(), () => false)) protectedPaths.push(caseAlias);
+  for (const path of protectedPaths) await assert.rejects(assertSrtWritablePath(path), /installation/i, path);
+  await assert.doesNotReject(assertSrtWritablePath(sibling));
+  await assert.rejects(assertSrtSessionPaths(native, sibling), /installation/i);
+  await assert.rejects(assertSrtSessionPaths(sibling, native), /installation/i);
+  await assert.rejects(assertSrtWritablePath(native, { forNewChild: true }), /installation/i);
+  await assert.doesNotReject(assertSrtWritablePath('/', { forNewChild: true }));
+
+  const pods = join(fixture, 'pods');
+  // An attempted scratch-volume setup would fail on this nonexistent parent.
+  const missingTemp = join(fixture, 'missing-temp');
+  const env = { ARTIPOD_PODS: pods, ARTIPOD_SRT_TMPDIR: missingTemp, TMPDIR: missingTemp };
+  const result = cli(['run', '--runtime', 'srt', '--dir', native, '-c', 'true'], env, { status: 1 });
+  assert.match(result.stdout + result.stderr, /installation/i);
+  await assert.rejects(fs.stat(pods), { code: 'ENOENT' });
+  await assert.rejects(fs.stat(missingTemp), { code: 'ENOENT' });
+});
+
 test('SRT prefers an exact local example alias before and after importing its expanded ref', async t => {
   const volume = await createProtectedVolume();
   t.after(() => volume.close());

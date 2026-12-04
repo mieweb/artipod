@@ -107,7 +107,7 @@ jobs:
     - run: npm ci
     - name: Run native shell, OCI, storage, and checkpoint tests
       run: |
-        npx --no-install vitest run src/native/image.test.ts src/native/volume.test.ts
+        npx --no-install vitest run src/native/image.test.ts src/native/volume.test.ts src/native/mount-path.test.ts
         node --test --test-concurrency=1 test/srt-runner.test.js test/srt-cli.test.js
     - name: Unmount the Linux test filesystem
       if: always() && runner.os == 'Linux' && env.ARTIPOD_SRT_TMPDIR != ''

@@ -5,6 +5,7 @@ import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
+import { assertSrtWritablePath } from './writable-path.js';
 
 const exec = promisify(execFile);
 const hdiutil = '/usr/bin/hdiutil';
@@ -180,7 +181,9 @@ export async function assertProtectedDirectory(path: string, options: { includeN
 }
 
 async function createMacVolume(): Promise<ProtectedVolume> {
-  const parent = await fs.mkdtemp(join(await fs.realpath(tmpdir()), 'artipod-srt-'));
+  const base = await fs.realpath(tmpdir());
+  await assertSrtWritablePath(base, { forNewChild: true });
+  const parent = await fs.mkdtemp(join(base, 'artipod-srt-'));
   const image = join(parent, 'volume.sparseimage');
   const mount = join(parent, 'mount');
   const parentDevice = (await fs.stat(parent)).dev;
@@ -239,6 +242,7 @@ export async function createProtectedVolume(): Promise<ProtectedVolume> {
   if (process.platform === 'darwin') return createMacVolume();
   if (process.platform !== 'linux') throw new Error('SRT protected volumes require macOS or Linux');
   const parent = await fs.realpath(process.env.ARTIPOD_SRT_TMPDIR || '/dev/shm');
+  await assertSrtWritablePath(parent, { forNewChild: true });
   await assertProtectedDirectory(parent);
   const root = await fs.mkdtemp(join(parent, 'artipod-srt-'));
   const close = () => removeSessionTree(root);

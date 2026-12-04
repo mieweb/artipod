@@ -13,6 +13,7 @@ import { DirectRegistryTransport, formatImageRef, parseImageRef } from '../oci/t
 import { materializeNativeImage } from './image.js';
 import { requireSrt, runSrtShell } from './runner.js';
 import { assertProtectedDirectory, createProtectedVolume, removeSessionTree } from './volume.js';
+import { assertSrtWritablePath } from './writable-path.js';
 
 interface NativeRunArgs {
   ref?: string;
@@ -29,12 +30,16 @@ interface NativeRunArgs {
 
 /** Check the nearest existing ancestor before creating even a named directory. */
 async function protectedParent(path: string): Promise<string> {
+  let existing: string | undefined;
   try {
-    const parent = await realpath(path);
-    await assertProtectedDirectory(parent);
-    return parent;
+    existing = await realpath(path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || path === dirname(path)) throw error;
+  }
+  if (existing) {
+    await assertSrtWritablePath(existing, { forNewChild: true });
+    await assertProtectedDirectory(existing);
+    return existing;
   }
   const parent = await protectedParent(dirname(path));
   const directory = join(parent, basename(path));
@@ -46,6 +51,7 @@ async function protectedParent(path: string): Promise<string> {
 
 /** Existing host directories can contain sockets or hardlinks to an outside file. */
 async function checkExistingWorkspace(root: string): Promise<void> {
+  await assertSrtWritablePath(root);
   const home = await realpath(homedir());
   if (root === parse(root).root || root === home || home.startsWith(root + '/')) {
     throw new Error('SRT requires a dedicated workspace directory');

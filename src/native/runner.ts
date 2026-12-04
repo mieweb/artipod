@@ -1,8 +1,10 @@
 import { fork } from 'node:child_process';
 import { mkdir, mkdtemp, realpath } from 'node:fs/promises';
 import { constants } from 'node:os';
-import { join, relative, sep } from 'node:path';
+import { join } from 'node:path';
 import { removeSessionTree } from './volume.js';
+import { assertSrtSessionPaths } from './writable-path.js';
+export { assertSrtWritablePath } from './writable-path.js';
 
 export function requireSrt(): void {
   if (process.platform !== 'darwin' && process.platform !== 'linux') {
@@ -33,10 +35,7 @@ export async function runSrtShell(workspace: string, command: string | undefined
   options.signal?.throwIfAborted();
   const root = await realpath(workspace);
   const scratch = await realpath(options.scratchDirectory);
-  const scratchPath = relative(root, scratch);
-  if (scratchPath !== '..' && !scratchPath.startsWith('..' + sep)) {
-    throw new Error('SRT control files must live outside the pod workspace.');
-  }
+  await assertSrtSessionPaths(root, scratch);
 
   // The SDK uses process-wide policy, environment, cwd and proxy sockets.
   // Give each invocation a trusted supervisor with its own environment.
