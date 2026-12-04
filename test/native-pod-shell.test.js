@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, fork } from 'node:child_process';
 import { once } from 'node:events';
-import { access, chmod, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -207,4 +207,40 @@ test('a conflicting listener cannot acknowledge startup for the native relay', {
     code: 125, stderr: /Shell relay failed to listen/,
   });
   await assert.rejects(access(marker), { code: 'ENOENT' });
+});
+
+test('unsafe endpoint metadata prevents the pod command from running', { skip: !linux }, async t => {
+  const working = await checkedRoot(t);
+  const directory = await mkdtemp(join(working, 's-'));
+  const pod = await sandbox();
+  t.after(() => pod.dispose());
+  const marker = 'endpoint-command-started';
+  async function expectRejection(socketPath, reason) {
+    const shell = createNativePodShell(pod, { root: working, endpoint: { port: 13306, socketPath } });
+    await assert.rejects(shell.exec(`touch ${marker}`), reason);
+    await assert.rejects(pod.zfs.promises.stat('/' + marker), { code: 'ENOENT' });
+  }
+
+  const privateSocketRequired = /requires a private host-owned socket and directory/;
+  const regularFile = join(directory, 'file');
+  await writeFile(regularFile, '', { mode: 0o600 });
+  await expectRejection(regularFile, privateSocketRequired);
+
+  const socketPath = join(directory, 'service.sock');
+  const server = createServer();
+  server.listen(socketPath);
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await chmod(socketPath, 0o600);
+  const alias = join(directory, 'alias');
+  await symlink(socketPath, alias);
+  await expectRejection(alias, /Invalid native socket endpoint/);
+
+  await chmod(socketPath, 0o660);
+  await expectRejection(socketPath, privateSocketRequired);
+  await chmod(socketPath, 0o600);
+  for (const mode of [0o710, 0o701]) {
+    await chmod(directory, mode);
+    await expectRejection(socketPath, privateSocketRequired);
+  }
 });
