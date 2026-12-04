@@ -91,6 +91,12 @@ export interface DirectRegistryOptions {
   rewriteUrl?: (url: string) => string;
 }
 
+// An intercepted fetch can return a locked or cloned response. Discard our
+// unused branch without waiting for another reader to finish its copy.
+function discardResponseBody(response: Response): void {
+  if (response.body && !response.body.locked) void response.body.cancel().catch(() => {});
+}
+
 export class DirectRegistryTransport implements OciTransport {
   private readonly fetchFn: typeof fetch;
   private readonly rewriteUrl: (url: string) => string;
@@ -114,21 +120,22 @@ export class DirectRegistryTransport implements OciTransport {
   }
 
   private async request(ref: ImageRef, url: string, accept?: string, signal?: AbortSignal): Promise<Response> {
-    const doFetch = (token?: string) =>
-      this.fetchFn(this.rewriteUrl(url), {
+    const doFetch = async (token?: string) => {
+      const response = await this.fetchFn(this.rewriteUrl(url), {
         signal,
         headers: {
           ...(accept ? { accept } : {}),
           ...(token ? { authorization: `Bearer ${token}` } : {}),
         },
       });
+      if (!response.ok) discardResponseBody(response);
+      return response;
+    };
 
     const cacheKey = `${this.registryHost(ref)}/${ref.repo}`;
     let response = await doFetch(this.tokens.get(cacheKey));
     if (response.status === 401) {
       const challenge = response.headers.get('www-authenticate') ?? '';
-      // A challenge body may still be streaming when its headers arrive.
-      await response.body?.cancel();
       const token = await this.anonymousToken(challenge, signal);
       if (token) {
         this.tokens.set(cacheKey, token);
@@ -136,7 +143,6 @@ export class DirectRegistryTransport implements OciTransport {
       }
     }
     if (!response.ok) {
-      await response.body?.cancel();
       throw new Error(`Registry request failed (${response.status} ${response.statusText}): ${url}`);
     }
     return response;
@@ -157,7 +163,7 @@ export class DirectRegistryTransport implements OciTransport {
     if (params.scope) url.searchParams.set('scope', params.scope);
     const response = await this.fetchFn(this.rewriteUrl(url.toString()), { signal });
     if (!response.ok) {
-      await response.body?.cancel();
+      discardResponseBody(response);
       return null;
     }
     const body = (await response.json()) as { token?: string; access_token?: string };

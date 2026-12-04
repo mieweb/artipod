@@ -5,7 +5,42 @@ import { describe, expect, it } from 'vitest';
 import { DirectRegistryTransport, parseImageRef } from './transport.js';
 import type { Digest } from './digest.js';
 
-describe('OCI registry cancellation', () => {
+describe('OCI registry response lifecycle', () => {
+  it.each(['cloned', 'locked'])('can authenticate while a custom fetch holds a %s challenge body', async kind => {
+    const challenge = new Response('challenge', {
+      status: 401, headers: { 'www-authenticate': 'Bearer realm="https://auth.example/token"' },
+    });
+    const clone = kind === 'cloned' ? challenge.clone() : undefined;
+    const reader = kind === 'locked' ? challenge.body!.getReader() : undefined;
+    let requests = 0;
+    const transport = new DirectRegistryTransport({
+      fetchFn: async () => {
+        requests++;
+        if (requests === 1) return challenge;
+        if (requests === 2) return Response.json({ token: 'fixture' });
+        return Response.json({ schemaVersion: 2 });
+      },
+    });
+    const result = transport.resolve(parseImageRef('example.test/demo:latest')).then(value => value, error => error);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const requestsBeforeOtherReaderFinished = requests;
+    if (clone) await clone.text();
+    if (reader) await reader.cancel();
+    expect(requestsBeforeOtherReaderFinished).toBe(3);
+    expect(await result).toHaveProperty('manifestDigest');
+  });
+
+  it('preserves the registry status when an interceptor holds the error body lock', async () => {
+    const denied = new Response('denied', { status: 403 });
+    const reader = denied.body!.getReader();
+    try {
+      const transport = new DirectRegistryTransport({ fetchFn: async () => denied });
+      await expect(transport.resolve(parseImageRef('example.test/demo:latest'))).rejects.toThrow('Registry request failed (403');
+    } finally {
+      await reader.cancel();
+    }
+  });
+
   it.each(['challenge headers', 'token body', 'authenticated manifest body', 'authenticated blob body'])(
     'interrupts a stalled %s',
     async stage => {
