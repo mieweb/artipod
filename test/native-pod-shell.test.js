@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { createSocketRelay } from '../dist/native/socket-relay.js';
-import { chmod, access, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { execFile, fork } from 'node:child_process';
 import { once } from 'node:events';
+import { access, chmod, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
+import { createSocketRelay } from '../dist/native/socket-relay.js';
 import { configure, fs, InMemory } from '@zenfs/core';
 import { createNativePodShell } from '@artipod/core/native';
 import { createSandbox } from '@artipod/core/sandbox';
@@ -89,6 +89,54 @@ async function waitFor(check) {
     await delay(40);
   }
 }
+
+test('SIGINT during staging retires the decrypted checkout', { skip: !linux, timeout: 15000 }, async t => {
+  const working = await checkedRoot(t);
+  const worker = fork(new URL('../dist/native/pod-shell-worker.js', import.meta.url), [], {
+    env: { PATH: process.env.PATH, ARTIPOD_SRT_TMPDIR: working },
+    execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+  });
+  t.after(() => { if (worker.exitCode === null && !worker.signalCode) worker.kill('SIGKILL'); });
+  const exit = once(worker, 'exit');
+  const [ready] = await once(worker, 'message', { signal: AbortSignal.timeout(10000) });
+  assert.ok(ready.directory, ready.error);
+  await writeFile(join(ready.directory, 'staged.txt'), 'fixture');
+  worker.kill('SIGINT');
+  const [code, signal] = await exit;
+  assert.equal(signal, null);
+  assert.equal(code, 1);
+  assert.deepEqual(await readdir(working), []);
+});
+
+test('cancelling a stalled virtual file read releases the checkout for the next command', { skip: !linux, timeout: 20000 }, async t => {
+  const working = await checkedRoot(t);
+  const base = await sandbox();
+  await base.zfs.promises.writeFile('/example', 'complete');
+  const reading = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  let stall = true;
+  const fs = Object.create(base.zfs.promises);
+  fs.readFile = async (...args) => {
+    if (stall) {
+      stall = false;
+      reading.resolve();
+      await resume.promise;
+    }
+    return base.zfs.promises.readFile(...args);
+  };
+  const shell = createNativePodShell({ ...base, zfs: { promises: fs } }, { root: working });
+  t.after(() => { resume.resolve(); shell.dispose(); });
+  const controller = new AbortController();
+  const first = shell.exec('true', { signal: controller.signal });
+  const rejected = assert.rejects(first, { name: 'AbortError' });
+  await reading.promise;
+  controller.abort();
+  await rejected;
+  assert.deepEqual(await readdir(working), []);
+  assert.equal((await shell.exec('cat example')).stdout, 'complete');
+  resume.resolve();
+  assert.deepEqual(await readdir(working), []);
+});
 
 test('a lost worker terminates its native command and retires its protected checkout', { skip: !linux }, async t => {
   const working = await checkedRoot(t);

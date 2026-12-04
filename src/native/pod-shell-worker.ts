@@ -49,8 +49,10 @@ async function ownCheckout(): Promise<void> {
   const cancelled = new AbortController();
   process.once('disconnect', () => disconnected.abort());
   const terminated = () => { process.exitCode = 1; disconnected.abort(); };
-  process.once('SIGTERM', terminated);
-  process.once('SIGHUP', terminated);
+  // A second terminal interrupt must also leave the worker alive to finish cleanup.
+  process.on('SIGINT', terminated);
+  process.on('SIGTERM', terminated);
+  process.on('SIGHUP', terminated);
   process.on('message', request => { if (request === 'cancel') cancelled.abort(); });
   const signal = AbortSignal.any([disconnected.signal, cancelled.signal]);
   const requests = on(process, 'message', { signal: disconnected.signal });
