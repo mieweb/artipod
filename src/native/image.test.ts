@@ -77,6 +77,74 @@ describe('native OCI image', () => {
     expect(await fs.readFile(join(root, '.artipod', 'keys'), 'utf8')).toBe('trusted');
   });
 
+  it('binds hardlinks to the target inode visible at that tar entry, including chains', async () => {
+    const digest = await image([{ path: 'target', content: 'old', mode: 0o640 }], [
+      { path: 'before', type: 'hardlink', linkTarget: 'target' },
+      { path: 'chain', type: 'hardlink', linkTarget: 'before' },
+      { path: 'target', content: 'new', mode: 0o755 },
+      { path: 'after', type: 'hardlink', linkTarget: 'target' },
+    ]);
+    await materializeNativeImage(store, digest, root, '/');
+    const old = await fs.stat(join(root, 'before'));
+    const current = await fs.stat(join(root, 'target'));
+    expect(old.ino).not.toBe(current.ino);
+    expect(old.ino).toBe((await fs.stat(join(root, 'chain'))).ino);
+    expect(current.ino).toBe((await fs.stat(join(root, 'after'))).ino);
+    expect(old.mode & 0o777).toBe(0o640);
+    expect(current.mode & 0o777).toBe(0o755);
+    expect(await fs.readFile(join(root, 'chain'), 'utf8')).toBe('old');
+    expect(await fs.readFile(join(root, 'after'), 'utf8')).toBe('new');
+  });
+
+  it.each(['dir/.wh.target', 'dir/.wh..wh..opq'])('applies %s before binding a same-layer forward link chain', async marker => {
+    const digest = await image([{ path: 'dir/target', content: 'old' }], [
+      { path: 'first', type: 'hardlink', linkTarget: 'second' },
+      { path: 'second', type: 'hardlink', linkTarget: 'dir/target' },
+      { path: 'dir/target', content: 'new' }, { path: marker },
+    ], [{ path: 'dir/.wh.target' }]);
+    await materializeNativeImage(store, digest, root, '/');
+    expect(await fs.readFile(join(root, 'first'), 'utf8')).toBe('new');
+    expect((await fs.stat(join(root, 'first'))).ino).toBe((await fs.stat(join(root, 'second'))).ino);
+    await expect(fs.stat(join(root, 'dir/target'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('binds surviving aliases before an implied ancestor changes type, and rejects later links into the removed subtree', async () => {
+    const base: TarSpec[] = [{ path: 'a/b/old', content: 'old' }];
+    const link: TarSpec = { path: 'keep', type: 'hardlink', linkTarget: 'a/b/old' };
+    const replacement: TarSpec = { path: 'a', content: 'new' };
+    const wrongOrder = await image(base, [replacement, link]);
+    await expect(materializeNativeImage(store, wrongOrder, root, '/')).rejects.toThrow(/Invalid image hardlink target/);
+    expect(await fs.readdir(root)).toEqual([]);
+    const rightOrder = await image(base, [link, replacement]);
+    await materializeNativeImage(store, rightOrder, root, '/');
+    expect(await fs.readFile(join(root, 'keep'), 'utf8')).toBe('old');
+    expect(await fs.readFile(join(root, 'a'), 'utf8')).toBe('new');
+  });
+
+  it('allows a later tar entry to replace a directory implied earlier in the same layer', async () => {
+    const stale = await image([
+      { path: 'a/b', content: 'child' }, { path: 'a', content: 'replacement' },
+      { path: 'saved', type: 'hardlink', linkTarget: 'a/b' },
+    ]);
+    await expect(materializeNativeImage(store, stale, root, '/')).rejects.toThrow(/Invalid image hardlink target/);
+    const digest = await image([
+      { path: 'a/b', content: 'child' },
+      { path: 'saved', type: 'hardlink', linkTarget: 'a/b' },
+      { path: 'a', content: 'replacement' },
+    ]);
+    await materializeNativeImage(store, digest, root, '/');
+    expect(await fs.readFile(join(root, 'a'), 'utf8')).toBe('replacement');
+    expect(await fs.readFile(join(root, 'saved'), 'utf8')).toBe('child');
+  });
+
+  it('refuses to bind a forward link from another layer after an explicit whiteout', async () => {
+    const digest = await image([{ path: 'target', content: 'old' }], [
+      { path: 'alias', type: 'hardlink', linkTarget: 'target' }, { path: '.wh.target' },
+    ], [{ path: 'target', content: 'new' }]);
+    await expect(materializeNativeImage(store, digest, root, '/')).rejects.toThrow(/Invalid image hardlink target/);
+    expect(await fs.readdir(root)).toEqual([]);
+  });
+
   it('replaces an implicit lower directory with a file from a later layer', async () => {
     const digest = await image([{ path: 'a/b/old', content: 'gone' }], [{ path: 'a', content: 'replacement' }]);
     expect(await materializeNativeImage(store, digest, root, '/')).toEqual({ at: '/', files: 1 });

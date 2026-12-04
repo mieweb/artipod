@@ -4,10 +4,9 @@ import type { Digest } from '../oci/digest.js';
 import { createNativeWorkspaceFs } from '../oci/node-workspace.js';
 import { loadImageLayers, type ImageManifest } from '../oci/pull.js';
 import type { OciStore } from '../oci/store.js';
-import { whiteoutPathFor, whiteoutTarget, type LayerEntry } from '../oci/tar.js';
-import { mergeLayerEntries } from '../oci/view.js';
+import { whiteoutTarget, type LayerEntry } from '../oci/tar.js';
 
-type ImageEntry = LayerEntry & { layer: number };
+type ImageEntry = LayerEntry & { layer: number; source?: ImageEntry };
 
 function checkPath(path: string): void {
   if (typeof path !== 'string' || !path.startsWith('/') || path.includes('\0') ||
@@ -32,66 +31,79 @@ function linkDestination(path: string, target?: string): string {
   return destination;
 }
 
-function orderLayers(layers: LayerEntry[][]): LayerEntry[][] {
-  const lowerParents = new Set<string>();
-  return layers.map(layer => {
-    const markers: LayerEntry[] = [];
-    const content: LayerEntry[] = [];
+/** Apply whiteouts to the lower view, then process additions in tar order.
+ * Hardlinks capture an entry object so later path replacements can't retarget them. */
+function nativeImageView(layers: LayerEntry[][]): Map<string, ImageEntry> {
+  const live = new Map<string, ImageEntry>();
+  function removeChildren(directory: string) {
+    if (directory === '/') { live.clear(); return; }
+    if (live.get(directory)?.type !== 'dir') return;
+    const prefix = directory + '/';
+    for (const path of live.keys()) if (path.startsWith(prefix)) live.delete(path);
+  }
+  layers.forEach((layer, index) => {
+    const unapplied = new Map<string, ImageEntry>();
     const names = new Set<string>();
     for (const entry of layer) {
       checkPath(entry.path);
       if (entry.path === '/' || names.has(entry.path)) throw new Error(`Duplicate or invalid image entry: ${entry.path}`);
       names.add(entry.path);
       const marker = whiteoutTarget(entry.path);
-      if (marker?.kind === 'delete') {
+      if (!marker) {
+        if (!Number.isSafeInteger(entry.mode) || entry.mode < 0 || entry.mode > 0o7777) throw new Error(`Invalid image mode: ${entry.path}`);
+        unapplied.set(entry.path, { ...entry, layer: index, source: undefined });
+      } else if (marker.kind === 'opaque') {
+        removeChildren(marker.dir);
+      } else {
         if (marker.target === '/') throw new Error('Invalid image whiteout at the root');
         checkPath(marker.target);
+        removeChildren(marker.target);
+        live.delete(marker.target);
       }
-      if (marker) markers.push(entry);
-      else {
-        // An archive may omit its directory entries. Replace a formerly
-        // implied directory's whole subtree in this layer, before any future
-        // layer can recreate that directory and expose the old children.
-        if (entry.type !== 'dir' && lowerParents.has(entry.path)) {
-          markers.push({ ...entry, path: whiteoutPathFor(entry.path) });
+    }
+    const tarEntries = [...unapplied.values()];
+    for (const entry of tarEntries) {
+      unapplied.delete(entry.path);
+      // Index implicit directories too: replacing one removes its descendants
+      // at this precise point in the archive. Never traverse an archive link.
+      for (let parent = posix.dirname(entry.path); parent !== '/'; parent = posix.dirname(parent)) {
+        const existing = live.get(parent);
+        if (existing && existing.type !== 'dir') {
+          throw new Error(`Image parent is not a directory: ${parent}`);
         }
-        content.push(entry);
+        if (!existing) {
+          live.set(parent, { path: parent, type: 'dir', layer: index, mode: 0o700, size: 0, offset: 0, mtimeMs: 0 });
+        }
       }
-    }
-    for (const entry of content) {
-      for (let parent = posix.dirname(entry.path); parent !== '/' && !lowerParents.has(parent); parent = posix.dirname(parent)) {
-        lowerParents.add(parent);
+      if (entry.type === 'hardlink') {
+        const target = entry.linkTarget ?? '';
+        checkPath(target);
+        // A missing name may be a forward reference to another entry of this
+        // tar. A currently visible name takes precedence over its future value.
+        const source = live.get(target) ?? unapplied.get(target);
+        if (target === entry.path || !source || (source.type !== 'file' && source.type !== 'hardlink')) {
+          throw new Error(`Invalid image hardlink target: ${entry.path} -> ${target}`);
+        }
+        entry.source = source;
       }
+      if (entry.type !== 'dir') removeChildren(entry.path);
+      live.set(entry.path, entry);
     }
-    // Whiteouts apply to lower layers even when the tar lists the marker last.
-    return [...markers, ...content];
+    // Resolve forward chains after this tar is complete. Path compression
+    // makes long chains linear and keeps the original file alive across layers.
+    for (const entry of tarEntries) {
+      if (entry.type !== 'hardlink') continue;
+      let source = entry;
+      const chain = new Set<ImageEntry>();
+      while (source.type === 'hardlink') {
+        if (!source.source || chain.has(source)) throw new Error(`Cyclic image hardlink: ${source.path}`);
+        chain.add(source);
+        source = source.source;
+      }
+      for (const link of chain) link.source = source;
+    }
   });
-}
-
-/** A tar hardlink retains its inode when a later layer replaces/removes its target. */
-function hardlinkResolver(layers: LayerEntry[][], final: Map<string, ImageEntry>) {
-  const views = new Map([[layers.length - 1, final]]);
-  return (entry: ImageEntry): ImageEntry => {
-    const seen = new Set<string>();
-    while (entry.type === 'hardlink') {
-      const target = entry.linkTarget ?? '';
-      checkPath(target);
-      const key = `${entry.layer}:${entry.path}`;
-      if (seen.has(key)) throw new Error(`Cyclic image hardlink: ${entry.path}`);
-      seen.add(key);
-      let view = views.get(entry.layer);
-      if (!view) {
-        view = mergeLayerEntries(layers.slice(0, entry.layer + 1)).entries;
-        views.set(entry.layer, view);
-      }
-      const source = view.get(target);
-      if (!source || (source.type !== 'file' && source.type !== 'hardlink')) {
-        throw new Error(`Invalid image hardlink target: ${entry.path} -> ${target}`);
-      }
-      entry = source;
-    }
-    return entry;
-  };
+  return live;
 }
 
 /** The caller exclusively owns a fresh native workspace on its protected volume. */
@@ -103,14 +115,12 @@ export async function materializeNativeImage(store: OciStore, digest: Digest, ro
   const existing = await fs.readdir(root, { withFileTypes: true });
   if (existing.some(entry => entry.name !== '.artipod' || !entry.isDirectory())) throw new Error('Native image requires a fresh workspace');
   const manifest = JSON.parse(new TextDecoder().decode(await store.getBlob(digest))) as ImageManifest;
-  const { layers: unordered, layerBytes } = await loadImageLayers(store, digest, signal);
+  const { layers, layerBytes } = await loadImageLayers(store, digest, signal);
   signal?.throwIfAborted();
-  if (!Array.isArray(manifest.layers) || manifest.layers.length !== unordered.length) {
+  if (!Array.isArray(manifest.layers) || manifest.layers.length !== layers.length) {
     throw new Error('Image layer count does not match its config');
   }
-  const layers = orderLayers(unordered);
-  const entries = mergeLayerEntries(layers).entries;
-  const resolveHardlink = hardlinkResolver(layers, entries);
+  const entries = nativeImageView(layers);
   const directories = new Set<string>();
   const sources = new Map<string, ImageEntry>();
   const symlinks = new Map<string, string>();
@@ -123,7 +133,6 @@ export async function materializeNativeImage(store: OciStore, digest: Digest, ro
   }
   addAncestors(directories, at);
   for (const [path, entry] of entries) {
-    if (!Number.isSafeInteger(entry.mode) || entry.mode < 0 || entry.mode > 0o7777) throw new Error(`Invalid image mode: ${path}`);
     const name = posix.join(at, path);
     addAncestors(directories, entry.type === 'dir' ? name : posix.dirname(name));
     if (entry.type === 'symlink') {
@@ -131,7 +140,7 @@ export async function materializeNativeImage(store: OciStore, digest: Digest, ro
       addAncestors(targetNames, posix.join(at, destination));
       symlinks.set(name, posix.relative(posix.dirname(path), destination) || '.');
     } else if (entry.type === 'file' || entry.type === 'hardlink') {
-      const source = resolveHardlink(entry);
+      const source = entry.source ?? entry;
       if (![source.offset, source.size].every(n => Number.isSafeInteger(n) && n >= 0) ||
           source.offset + source.size > layerBytes[source.layer].length) throw new Error(`Invalid image file range: ${path}`);
       sources.set(name, source);
