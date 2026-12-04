@@ -1,0 +1,109 @@
+import assert from 'node:assert/strict';
+import { access, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { Worker } from 'node:worker_threads';
+import { configure, fs, InMemory } from '@zenfs/core';
+import { createNativePodShell } from '@artipod/core/native';
+import { createSandbox } from '@artipod/core/sandbox';
+import { createSandboxTools } from '@artipod/core/agent';
+
+const linux = process.platform === 'linux';
+const root = process.env.ARTIPOD_SRT_TMPDIR ?? '/dev/shm';
+const checkedRoot = async (t) => {
+  const directory = await mkdtemp(join(root, 'p-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return directory;
+};
+const sandbox = async () => {
+  await configure({ mounts: { '/': InMemory } });
+  return createSandbox({ zfs: fs, cwd: '/' });
+};
+
+test('the packaged public factory validates options and rejects unsupported hosts', async () => {
+  const base = await sandbox();
+  assert.throws(() => createNativePodShell(base, { root: 'relative' }), /absolute/);
+  assert.throws(() => createNativePodShell(base, { root, timeoutMs: 0 }), /timeout/);
+  const shell = createNativePodShell(base, { root });
+  if (!linux) await assert.rejects(shell.exec('true'), /Linux/);
+  shell.dispose();
+  await assert.rejects(shell.exec('true'), { name: 'AbortError' });
+});
+
+test('verification failure prevents reading or copying virtual files', { skip: !linux }, async t => {
+  const tmp = await mkdtemp(join(tmpdir(), 'artipod-root-'));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const file = join(tmp, 'file');
+  await writeFile(file, '');
+  const base = await sandbox();
+  const shell = createNativePodShell({
+    ...base, zfs: { get promises() { throw new Error('pod data accessed'); } },
+  }, { root: file });
+  await assert.rejects(shell.exec('true'), /root must/);
+  shell.dispose();
+});
+
+test('native Bash and agent file tools use the same pod, including writes before a nonzero exit', { skip: !linux }, async t => {
+  const working = await checkedRoot(t);
+  const base = await sandbox();
+  const shell = createNativePodShell(base, { root: working });
+  t.after(() => shell.dispose());
+  const tools = createSandboxTools(shell);
+  await tools.get('create_file').execute({ filePath: '/data.csv', content: 'name\nAda\nGrace\n' });
+  const response = await tools.get('bash').execute({
+    command: `python3 -I -B -c "import csv, pathlib; pathlib.Path('count.txt').write_text(str(len(list(csv.DictReader(open('data.csv'))))))"; exit 7`,
+  });
+  assert.equal(response.success, true);
+  assert.equal(JSON.parse(response.content).exitCode, 7);
+  assert.match((await tools.get('read_file').execute({ filePath: '/count.txt' })).content, /2/);
+  assert.equal((await shell.exec('cat count.txt')).stdout, '2');
+  const verbose = await shell.exec("python3 -I -B -c \"import sys; print('x'*150000); print('y'*150000, file=sys.stderr)\"");
+  for (const stream of [verbose.stdout, verbose.stderr]) {
+    assert.match(stream, /\[output truncated\]$/);
+    assert.ok(Buffer.byteLength(stream) < 33_000);
+  }
+  assert.deepEqual(await readdir(working), []);
+});
+
+test('timeout does not reconcile unconfirmed changes', { skip: !linux }, async t => {
+  const working = await checkedRoot(t);
+  const base = await sandbox();
+  const shell = createNativePodShell(base, { root: working, timeoutMs: 2000 });
+  t.after(() => shell.dispose());
+  await assert.rejects(shell.exec('printf unfinished > partial.txt; sleep 20'), { name: 'TimeoutError' });
+  await assert.rejects(base.zfs.promises.stat('/partial.txt'));
+  assert.deepEqual(await readdir(working), []);
+});
+
+async function waitFor(check) {
+  const deadline = Date.now() + 15_000;
+  while (!(await check())) {
+    if (Date.now() > deadline) throw new Error('Timed out waiting for the native session');
+    await delay(40);
+  }
+}
+
+test('a lost worker terminates its native command and retires its protected checkout', { skip: !linux }, async t => {
+  const working = await checkedRoot(t);
+  const source = `
+    import { workerData } from 'node:worker_threads';
+    import { createNativePodShell } from ${JSON.stringify(import.meta.resolve('@artipod/core/native'))};
+    import { createSandbox } from ${JSON.stringify(import.meta.resolve('@artipod/core/sandbox'))};
+    import { configure, InMemory, fs } from ${JSON.stringify(import.meta.resolve('@zenfs/core'))};
+    await configure({ mounts: { '/': InMemory } });
+    const shell = createNativePodShell(createSandbox({ zfs: fs, cwd: '/' }), { root: workerData });
+    await shell.exec('touch started; sleep 60');
+  `;
+  const worker = new Worker(new URL('data:text/javascript,' + encodeURIComponent(source)), { workerData: working });
+  try {
+    await waitFor(async () => {
+      for (const dir of await readdir(working)) {
+        if (await access(join(working, dir, 'w', 'started')).then(() => true, () => false)) return true;
+      }
+      return false;
+    });
+  } finally { await worker.terminate(); }
+  await waitFor(async () => !(await readdir(working)).length);
+});

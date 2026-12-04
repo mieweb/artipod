@@ -27,6 +27,8 @@ export interface SrtShellOptions {
   signal?: AbortSignal;
   /** Called after the sandboxed shell starts, before its exit is reported. */
   onStarted?: () => void;
+  /** Agent integrations drain the two pipes. The CLI inherits its terminal. */
+  onOutput?: (stream: 'stdout' | 'stderr', bytes: Buffer) => void;
 }
 
 /** Run one native session. The caller owns the lifetime of both protected directories. */
@@ -60,16 +62,36 @@ export async function runSrtShell(workspace: string, command: string | undefined
         TERM: process.env.TERM ?? 'dumb',
         SHELL: '/bin/bash', HISTFILE: '/dev/null', BASH_SILENCE_DEPRECATION_WARNING: '1',
       },
-      stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
+      stdio: options.onOutput ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['inherit', 'inherit', 'inherit', 'ipc'],
     });
+    if (options.onOutput) {
+      worker.stdout!.on('data', (bytes: Buffer) => options.onOutput!('stdout', bytes));
+      worker.stderr!.on('data', (bytes: Buffer) => options.onOutput!('stderr', bytes));
+    }
+    let started = false;
+    let completedCode: number | undefined;
     worker.on('message', message => {
-      if (message === 'started') options.onStarted?.();
+      if (message === 'started') {
+        started = true;
+        options.onStarted?.();
+      } else if (message && typeof message === 'object' && 'completedCode' in message && typeof message.completedCode === 'number') {
+        completedCode = message.completedCode;
+      }
     });
     const send = (message: string): void => {
       if (worker.connected) worker.send(message, () => { /* A closing worker has already received its stop. */ });
     };
     const interrupt = (): void => send('interrupt');
-    const cancel = (): void => send('cancel');
+    let escalation: NodeJS.Timeout | undefined;
+    const cancel = (): void => {
+      send('cancel');
+      // Linux SRT uses die-with-parent and an isolated PID namespace. Give its
+      // normal teardown time, then stop a stalled noninteractive supervisor.
+      if (options.onOutput && process.platform === 'linux' && !escalation) {
+        escalation = setTimeout(() => worker.kill('SIGKILL'), 5_000);
+        escalation.unref();
+      }
+    };
     process.on('SIGINT', interrupt);
     process.on('SIGTERM', cancel);
     process.on('SIGHUP', cancel);
@@ -77,12 +99,20 @@ export async function runSrtShell(workspace: string, command: string | undefined
     try {
       const exit = new Promise<number>((resolve, reject) => {
         worker.once('error', reject);
-        worker.once('exit', (code, signal) => resolve(code ?? (signal ? 128 + constants.signals[signal] : 1)));
+        // Capturing hosts require all inherited pipe writers to close before
+        // reading files or deciding that output and namespace teardown are done.
+        worker.once(options.onOutput ? 'close' : 'exit', (code: number | null, signal: NodeJS.Signals | null) =>
+          resolve(code ?? (signal ? 128 + constants.signals[signal] : 1)));
       });
-      worker.send({ command }, (error) => { if (error && worker.connected) cancel(); });
+      worker.send({ command, confirmExit: !!options.onOutput }, (error) => { if (error && worker.connected) cancel(); });
       if (options.signal?.aborted) cancel();
-      return await exit;
+      const status = await exit;
+      if (options.onOutput && started && completedCode !== status) {
+        throw new Error('SRT supervisor did not confirm a completed command and confinement cleanup');
+      }
+      return status;
     } finally {
+      clearTimeout(escalation);
       options.signal?.removeEventListener('abort', cancel);
       process.off('SIGINT', interrupt);
       process.off('SIGTERM', cancel);

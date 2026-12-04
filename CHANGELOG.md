@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Linux agent hosts can run native Bash against a mounted virtual pod with
+  `createNativePodShell` from `@artipod/core/native`. Commands share file
+  updates with the pod's existing agent tools. [Native pod shell API](docs/srt.md#linux-agent-tools-over-a-virtual-pod)
+
 ## [0.14.0] - 2026-12-03
 
 ### Added

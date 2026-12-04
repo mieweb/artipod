@@ -154,8 +154,15 @@ if (process.send) {
   process.once('message', async (message: unknown) => {
     try {
       if (!message || typeof message !== 'object') throw new Error('SRT startup interrupted.');
-      const command = (message as { command?: string }).command;
-      process.exitCode = await run(command);
+      const { command, confirmExit } = message as { command?: string; confirmExit?: boolean };
+      const code = await run(command);
+      process.exitCode = code;
+      // The embedding host reconciles pod writes only after the workload and
+      // native isolation teardown both completed. Process exit alone could
+      // instead be the unexpected death of this supervisor.
+      if (confirmExit && process.connected) {
+        await new Promise<void>(resolve => process.send!({ completedCode: code }, () => resolve()));
+      }
     } catch (error) {
       console.error('artipod srt: ' + (error instanceof Error ? error.message : String(error)));
       process.exitCode = 1;
