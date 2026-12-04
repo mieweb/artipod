@@ -309,6 +309,9 @@ export async function withNativeProjectTree<T>(
   ) {
     throw new Error('Native project workdir was replaced or made public');
   }
+  // The command may have locked the checkout root too. It is private host
+  // staging, so its mode is never imported into the project's virtual root.
+  if ((after.mode & 0o700) !== 0o700) await native.chmod(directory, 0o700);
   const output = await inspectOutput(directory, original, limits);
   limits.signal?.throwIfAborted();
   await reconcile(zfs.promises, original, output, limits.signal);

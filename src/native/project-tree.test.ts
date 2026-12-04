@@ -76,6 +76,19 @@ describe('SRT project tree adapter', () => {
     expect(await fs.readFile('/note', 'utf8')).toBe('original');
   });
 
+  it('imports an unreadable file directly beneath a locked checkout root', async () => {
+    const fs = project.zfs.promises;
+    const rootMode = (await fs.lstat('/')).mode;
+    await withNativeProjectTree(project.zfs, work, async dir => {
+      await native.writeFile(join(dir, 'private'), 'retained', { mode: 0 });
+      await native.chmod(dir, 0o500);
+    });
+    expect((await fs.lstat('/')).mode).toBe(rootMode);
+    expect((await fs.lstat('/private')).mode & 0o777).toBe(0);
+    await fs.chmod('/private', 0o400);
+    expect(await fs.readFile('/private', 'utf8')).toBe('retained');
+  });
+
   it('preserves new and existing directory permissions, including modes restored after child edits', async () => {
     const fs = project.zfs.promises;
     await fs.mkdir('/existing', { mode: 0o750 });
