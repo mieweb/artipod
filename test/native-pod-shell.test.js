@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFile, fork } from 'node:child_process';
+import { execFile, fork, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { access, chmod, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -265,3 +266,77 @@ test('unsafe endpoint metadata prevents the pod command from running', { skip: !
     await expectRejection(socketPath, privateSocketRequired);
   }
 });
+
+for (const shutdown of ['cancellation', 'worker loss']) {
+  test(`an active scoped relay retires on ${shutdown}`, { skip: !linux, timeout: 25000 }, async t => {
+    const working = await checkedRoot(t);
+    const socketPath = join(await checkedRoot(t), 'service.sock');
+    const deadline = AbortSignal.timeout(12000);
+    // SO_PEERCRED identifies this connection's socat child in the host PID namespace.
+    const service = spawn('/usr/bin/python3', ['-I', '-u', '-c', `
+import os, socket, struct, sys
+with socket.socket(socket.AF_UNIX) as server:
+    server.bind(sys.argv[1])
+    os.chmod(sys.argv[1], 0o600)
+    server.listen()
+    print('listening')
+    peer, _ = server.accept()
+    with peer, peer.makefile('rb') as stream:
+        assert stream.readline() == b'ready\\n'
+        print(struct.unpack('3i', peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0])
+        assert stream.read(1) == b''
+        print('closed')
+`, socketPath], { stdio: ['ignore', 'pipe', 'inherit'] });
+    t.after(() => service.kill());
+    const records = createInterface({ input: service.stdout, signal: deadline })[Symbol.asyncIterator]();
+    assert.equal((await records.next()).value, 'listening');
+
+    const source = `
+      import { parentPort, workerData } from 'node:worker_threads';
+      import { createNativePodShell } from ${JSON.stringify(import.meta.resolve('@artipod/core/native'))};
+      import { createSandbox } from ${JSON.stringify(import.meta.resolve('@artipod/core/sandbox'))};
+      import { configure, InMemory, fs } from ${JSON.stringify(import.meta.resolve('@zenfs/core'))};
+      await configure({ mounts: { '/': InMemory } });
+      const shell = createNativePodShell(createSandbox({ zfs: fs, cwd: '/' }), workerData);
+      const controller = new AbortController();
+      parentPort.once('message', () => controller.abort());
+      try {
+        await shell.exec('exec 9<>/dev/tcp/127.0.0.1/13306 || exit 1; echo ready >&9; read -r reply <&9', { signal: controller.signal });
+        parentPort.postMessage('completed');
+      } catch (error) {
+        parentPort.postMessage(error.name);
+      } finally { shell.dispose(); parentPort.close(); }
+    `;
+    const worker = new Worker(new URL('data:text/javascript,' + encodeURIComponent(source)), {
+      workerData: { root: working, endpoint: { port: 13306, socketPath } },
+    });
+    try {
+      const child = Number((await records.next()).value);
+      assert.ok(Number.isInteger(child) && child > 0, 'service must observe the live relay');
+      const status = await readFile(`/proc/${child}/status`, 'utf8');
+      const listener = Number(status.match(/^PPid:\s+(\d+)$/m)[1]);
+      const namespacePath = pid => `/proc/${pid}/ns/net`;
+      const namespace = await readlink(namespacePath(child));
+      assert.equal(await readlink(namespacePath(listener)), namespace);
+      assert.notEqual(await readlink(namespacePath('self')), namespace);
+
+      if (shutdown === 'cancellation') {
+        const result = once(worker, 'message', { signal: deadline });
+        worker.postMessage('cancel');
+        assert.deepEqual(await result, ['AbortError']);
+      } else {
+        await worker.terminate();
+      }
+      assert.equal((await records.next()).value, 'closed');
+      await waitFor(async () => {
+        for (const pid of [listener, child]) {
+          try { if (await readlink(namespacePath(pid)) === namespace) return false; }
+          catch (error) { if (error.code !== 'ENOENT') throw error; }
+        }
+        return !(await readdir(working)).length;
+      });
+    } finally {
+      await worker.terminate();
+    }
+  });
+}
