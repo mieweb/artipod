@@ -1,8 +1,8 @@
 /** Copy a single, already-confined Artipod project into a private native workdir. */
-import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { constants, type Stats } from 'node:fs';
 import * as native from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { ZenFsLike } from '../sandbox/types.js';
 import { whiteoutTarget } from '../oci/tar.js';
 
@@ -129,15 +129,42 @@ async function stageProject(fs: ProjectFs, directory: string, limits: NativeProj
   return original;
 }
 
+// Pin the quiescent checkout inode under our own name before changing its
+// mode. A symlink, replacement, or inode with a link outside the checkout
+// must never gain read permission as a side effect of inspection.
+async function openForInspection(path: string, expected: Stats): Promise<native.FileHandle> {
+  const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  if (expected.mode & 0o400) return native.open(path, flags);
+  const alias = join(dirname(path), '.artipod-read-' + randomUUID());
+  let file: native.FileHandle | undefined;
+  await native.link(path, alias);
+  try {
+    try {
+      const pinned = await native.lstat(alias);
+      if (!pinned.isFile() || pinned.dev !== expected.dev || pinned.ino !== expected.ino || pinned.nlink !== 2) {
+        throw new Error('Native project file changed before inspection');
+      }
+      const mode = pinned.mode & 0o7777;
+      await native.chmod(alias, mode | 0o400);
+      try { file = await native.open(alias, flags); }
+      finally { await native.chmod(alias, mode); }
+    } finally {
+      await native.unlink(alias);
+    }
+    return file;
+  } catch (error) {
+    await file?.close();
+    throw error;
+  }
+}
+
 /** Read through the verified descriptor, bounded even if its size changes. */
-async function readOutput(path: string, budget: ReturnType<typeof treeBudget>, signal?: AbortSignal) {
-  const file = await native.open(
-    path,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  );
+async function readOutput(path: string, expected: Stats, budget: ReturnType<typeof treeBudget>, signal?: AbortSignal) {
+  const file = await openForInspection(path, expected);
   try {
     const stat = await file.stat();
     assertRegularFile(stat, path);
+    if (stat.dev !== expected.dev || stat.ino !== expected.ino) throw new Error('Native project file changed before inspection');
     budget.countBytes(stat.size);
     const bytes = Buffer.alloc(stat.size);
     let offset = 0;
@@ -150,7 +177,7 @@ async function readOutput(path: string, budget: ReturnType<typeof treeBudget>, s
     if ((await file.read(Buffer.alloc(1), 0, 1, offset)).bytesRead) {
       throw new Error('Native project file grew while being read');
     }
-    return { bytes, mode: stat.mode & 0o777 };
+    return { bytes, mode: expected.mode & 0o777 };
   } finally {
     await file.close();
   }
@@ -179,7 +206,7 @@ async function inspectOutput(directory: string, original: Map<string, OriginalEn
         await inspect(path, depth + 1);
       } else {
         assertRegularFile(stat, path);
-        const { bytes, mode } = await readOutput(stagedPath, budget, limits.signal);
+        const { bytes, mode } = await readOutput(stagedPath, stat, budget, limits.signal);
         const previous = original.get(path);
         const changed = previous?.kind !== 'file' || previous.digest !== fileDigest(bytes);
         output.set(path, { kind: 'file', mode, bytes: changed ? bytes : undefined });

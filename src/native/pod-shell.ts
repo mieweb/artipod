@@ -84,6 +84,7 @@ export function createNativePodShell(sandbox: Sandbox, options: NativePodShellOp
   let busy = false;
   return {
     fs: sandbox.fs, zfs: sandbox.zfs, identity: sandbox.identity, namespace: sandbox.namespace,
+    notifyExecChanges: () => sandbox.notifyExecChanges?.(),
     getCwd: () => '/', getEnv: () => ({}), customCommands: [],
     complete: async (line) => ({ candidates: [], replaceStart: line.length }),
     async exec(command: string, opts?: SandboxExecOptions) {
@@ -91,7 +92,11 @@ export function createNativePodShell(sandbox: Sandbox, options: NativePodShellOp
       const signals = [lifetime.signal, AbortSignal.timeout(timeout)];
       if (opts?.signal) signals.push(opts.signal);
       busy = true;
-      try { return await execute(sandbox, config, command, AbortSignal.any(signals)); }
+      try {
+        const result = await execute(sandbox, config, command, AbortSignal.any(signals));
+        if (!opts?.transient) sandbox.notifyExecChanges?.();
+        return result;
+      }
       finally { busy = false; }
     },
     dispose() {

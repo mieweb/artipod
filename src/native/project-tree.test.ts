@@ -150,6 +150,7 @@ describe('SRT project tree adapter', () => {
       await fs.writeFile('/original', 'before');
       const outside = join(scratch, 'outside');
       await native.writeFile(outside, 'private');
+      await native.chmod(outside, 0);
       const run = async () => {
         await native.writeFile(join(work, 'original'), 'after');
         await native.writeFile(join(work, 'valid'), 'new');
@@ -159,6 +160,7 @@ describe('SRT project tree adapter', () => {
         if (invalid === 'metadata') await native.mkdir(join(work, '.artipod'));
       };
       await expect(withNativeProjectTree(project.zfs, work, run)).rejects.toThrow();
+      expect((await native.lstat(outside)).mode & 0o777).toBe(0);
       expect(await fs.readFile('/original', 'utf8')).toBe('before');
       expect(await fs.readdir('/')).toEqual(['original']);
     },
@@ -242,6 +244,7 @@ it('pushes edits to a lazy encrypted project ref for the next turn', async () =>
       await native.mkdir(join(dir, 'private', 'locked'), { mode: 0 });
       await native.rename(join(dir, 'input'), join(dir, 'private', 'output'));
       await native.appendFile(join(dir, 'private', 'output'), ' updated');
+      await native.chmod(join(dir, 'private', 'output'), 0);
     });
     expect(await pod.pushBasis()).not.toBeNull();
     const blobs = join(storeDirectory, 'blobs', 'sha256');
@@ -265,7 +268,19 @@ it('pushes edits to a lazy encrypted project ref for the next turn', async () =>
     expect((await pod.zfs.promises.readdir('/project')).sort()).toEqual(['new-file', 'private']);
     expect((await pod.zfs.promises.lstat('/project/private')).mode & 0o777).toBe(0o700);
     expect((await pod.zfs.promises.lstat('/project/private/locked')).mode & 0o777).toBe(0);
-    expect(await pod.zfs.promises.readFile('/project/private/output', 'utf8')).toBe('shared input updated');
+    expect((await pod.zfs.promises.lstat('/project/private/output')).mode & 0o777).toBe(0);
+    const nextCheckout = join(scratch, 'next-checkout');
+    await native.mkdir(nextCheckout, { mode: 0o700 });
+    const next = pod.createSandbox({ confineTo: '/project' });
+    try {
+      await withNativeProjectTree(next.zfs, nextCheckout, async dir => {
+        const file = join(dir, 'private', 'output');
+        expect((await native.lstat(file)).mode & 0o777).toBe(0);
+        if (process.getuid?.() !== 0) await expect(native.readFile(file)).rejects.toMatchObject({ code: 'EACCES' });
+        await native.chmod(file, 0o400);
+        expect(await native.readFile(file, 'utf8')).toBe('shared input updated');
+      });
+    } finally { next.dispose(); }
   } finally {
     pod?.dispose();
     await native.rm(scratch, { recursive: true, force: true });

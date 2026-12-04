@@ -139,7 +139,7 @@ export class OciViewFS extends IndexFS {
       } else {
         const resolved = entry.type === 'hardlink' ? resolveHardlink(entry) : entry;
         entries[path] = {
-          mode: constants.S_IFREG | (entry.mode & S_MASK || 0o644),
+          mode: constants.S_IFREG | (entry.mode & S_MASK),
           size: resolved.size,
           mtimeMs: entry.mtimeMs,
         };
