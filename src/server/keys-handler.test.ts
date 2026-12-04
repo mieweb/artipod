@@ -11,7 +11,8 @@ import type { PodFs } from '../podfs.js';
 import type { ZenFsLike } from '../sandbox/types.js';
 import { OciStore } from '../oci/store.js';
 import { sha256 } from '../oci/digest.js';
-import { generateBlobKey, isEncryptedBlob } from '../oci/cipher.js';
+import { ENCRYPTED_LAYER_MEDIA_TYPE, generateBlobKey, isEncryptedBlob } from '../oci/cipher.js';
+import { makeTar, gzipBytes } from '../oci/test-fixtures.js';
 import { OciLayoutPodStore } from '../manager/pod-store.js';
 import { HttpPodStore } from '../manager/http-store.js';
 import { pushEncryptedRef, pullEncryptedRef } from '../manager/encrypted-sync.js';
@@ -48,16 +49,16 @@ const appFetch = (app: ArtipodApp): typeof fetch =>
   ((input: RequestInfo | URL, init?: RequestInit) => app(new Request(input as string | URL, init))) as typeof fetch;
 
 /** A minimal encrypted image in `store` under `ref`; returns the layer digest. */
-async function seedEncryptedImage(store: OciStore, ref: string, marker: string) {
-  const layer = text(marker);
+async function seedEncryptedImage(store: OciStore, ref: string, marker: string | Uint8Array, mediaType = ENCRYPTED_LAYER_MEDIA_TYPE, diffId?: string) {
+  const layer = typeof marker === 'string' ? text(marker) : marker;
   const dLayer = await store.putBlob(layer);
-  const config = text(JSON.stringify({ diff_ids: [dLayer] }));
+  const config = text(JSON.stringify({ diff_ids: [diffId ?? dLayer] }));
   const dConfig = await store.putBlob(config);
   const manifest = text(
     JSON.stringify({
       schemaVersion: 2,
       config: { mediaType: 'application/vnd.artipod.volume.v1+json', digest: dConfig, size: config.length },
-      layers: [{ mediaType: 'application/vnd.artipod.volume.layer.v1.chunked+encrypted', digest: dLayer, size: layer.length }],
+      layers: [{ mediaType, digest: dLayer, size: layer.length }],
     }),
   );
   const dManifest = await store.putBlob(manifest);
@@ -106,6 +107,46 @@ describe('blind host (keyless serve, zero broker code)', () => {
     // and a plaintext-addressed read on the wire is refused, not leaked
     const res = await app(new Request(`${base}/api/pods/blobs/${dLayer}`));
     expect(res.status).toBe(404); // no alias on the host — the plain digest simply doesn't exist there
+  });
+
+  it('keeps opaque encrypted volume bytes, indexes wrapped tar, and publishes refs only after a successful parse', async () => {
+    const key = await generateBlobKey();
+    const src = new OciStore(zfs);
+    await src.init();
+    await src.enableEncryption(key);
+    const dst = new OciStore(bindContext({ root: '/reader' }).fs as unknown as ZenFsLike);
+    await dst.init();
+    await dst.enableEncryption(key);
+    await zfs.promises.mkdir('/relay', { recursive: true });
+    const relay = new OciLayoutPodStore(zfs.promises as unknown as PodFs, '/relay');
+    await relay.init();
+    const ref = 'volume:1';
+
+    const opaque = new Uint8Array(2049).fill(0x41);
+    opaque.set([0x1f, 0x8b]); // This raw payload shares gzip's introductory bytes.
+    const opaqueId = await seedEncryptedImage(src, ref, opaque);
+    await pushEncryptedRef(src, relay, ref, key);
+    await pullEncryptedRef(relay, dst, ref, key);
+    expect(await dst.getUncompressed(opaqueId)).toEqual(opaque);
+    expect((await dst.getLayerIndex(opaqueId)).entries).toEqual([]);
+
+    const tar = makeTar([{ path: 'note', content: 'hello' }]);
+    const tarId = await sha256(tar);
+    await seedEncryptedImage(src, ref, await gzipBytes(tar), ENCRYPTED_LAYER_MEDIA_TYPE, tarId);
+    await pushEncryptedRef(src, relay, ref, key);
+    await pullEncryptedRef(relay, dst, ref, key);
+    expect((await dst.getLayerIndex(tarId)).entries).toMatchObject([{ path: '/note', size: 5 }]);
+    const published = await dst.getRef(ref);
+
+    const incomplete = tar.subarray(0, 513); // Header plus one byte of the five-byte file.
+    const badId = await seedEncryptedImage(src, ref, incomplete, 'application/vnd.oci.image.layer.v1.tar');
+    await pushEncryptedRef(src, relay, ref, key);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(pullEncryptedRef(relay, dst, ref, key)).rejects.toThrow(/Truncated tar payload/);
+      expect(await dst.getRef(ref)).toEqual(published);
+      expect(await dst.hasUncompressed(badId)).toBe(false);
+      await expect(dst.getLayerIndex(badId)).rejects.toMatchObject({ code: 'ENOENT' });
+    }
   });
 
   it('an encrypted OciLayoutPodStore without its key serves ciphertext digests but 423s plaintext ones', async () => {

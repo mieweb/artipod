@@ -128,7 +128,20 @@ export async function pullImage(options: PullOptions): Promise<PullResult> {
     }
     // Anti-entropy skip: digest-addressed content already here never re-fetches.
     if (knownDiffId && (await store.hasBlob(layer.digest)) && (await store.hasUncompressed(knownDiffId))) {
-      const entryCount = (await store.getLayerIndex(knownDiffId)).entries.length;
+      let entries: LayerEntry[] | undefined;
+      try { entries = (await store.getLayerIndex(knownDiffId)).entries; }
+      catch (error) {
+        if ((error as { code?: string }).code !== 'ENOENT') throw error;
+      }
+      // Older interrupted pulls could leave just the twin. Empty indexes may
+      // also denote opaque encrypted volume data, so validate it as tar here.
+      if (!entries?.length) {
+        const rebuilt = indexTar(await store.getUncompressed(knownDiffId));
+        signal?.throwIfAborted();
+        if (!entries || rebuilt.length) await store.putLayerIndex(knownDiffId, rebuilt);
+        entries = rebuilt;
+      }
+      const entryCount = entries.length;
       layers.push({ digest: layer.digest, diffId: knownDiffId, size: layer.size, entryCount });
       onProgress?.(`layer ${i + 1}/${manifest.layers.length}: already present, skipped`);
       continue;
@@ -146,11 +159,10 @@ export async function pullImage(options: PullOptions): Promise<PullResult> {
       throw new Error(`Layer ${i} diff ID mismatch: config says ${expected}, content is ${diffId}`);
     }
     signal?.throwIfAborted();
-    await store.putUncompressed(diffId, uncompressed);
-
-    signal?.throwIfAborted();
     const entries: LayerEntry[] = indexTar(uncompressed);
     await store.putLayerIndex(diffId, entries);
+    signal?.throwIfAborted();
+    await store.putUncompressed(diffId, uncompressed);
     layers.push({ digest: layer.digest, diffId, size: layer.size, entryCount: entries.length });
   }
 

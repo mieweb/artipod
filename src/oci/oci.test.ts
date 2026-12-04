@@ -65,6 +65,12 @@ describe('tar indexer', () => {
     expect(() => tarPayloadBounds(sizeField('0'), '513', 1023)).toThrow(/padding/);
   });
 
+  it('rejects incomplete OCI tar headers in both indexing modes', () => {
+    const bytes = new TextEncoder().encode('opaque volume contents');
+    expect(() => indexTar(bytes)).toThrow('Truncated tar header');
+    expect(() => indexTar(bytes, { rejectUnsupportedTypes: true })).toThrow('Truncated tar header');
+  });
+
   it.each([false, true])('keeps the next header aligned after an ordinary PAX size override (strict=%s)', strict => {
     const tar = makeTar([
       { path: 'PaxHeader', typeflag: 'x', content: '9 size=3\n' },
