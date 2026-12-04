@@ -13,7 +13,7 @@ import { sha256, type Digest } from './digest.js';
 import { indexTar } from './tar.js';
 import { mergeLayerEntries, mountOciView } from './view.js';
 import { OciStore } from './store.js';
-import { DirectRegistryTransport, OciLayoutTransport, parseImageRef } from './transport.js';
+import { DirectRegistryTransport, OciLayoutTransport, parseImageRef, type OciTransport } from './transport.js';
 import { pullImage, loadImageLayers } from './pull.js';
 import { syncRef } from '../manager/sync.js';
 import { makeArtipodCommand } from './command.js';
@@ -210,6 +210,32 @@ describe('pullImage through the registry transport', () => {
     const image = await buildFakeImage();
     const transport = new DirectRegistryTransport({ fetchFn: fakeRegistryFetch(image, { corruptLayers: true }) });
     await expect(pullImage({ store, transport, ref: 'fake.test/demo/app:1.0' })).rejects.toThrow(/mismatch|tampered/);
+  });
+
+  it('does not publish a ref when a local transport completes its optional index read after cancellation', async () => {
+    const image = await buildFakeImage();
+    const annotation = encoder.encode('unused index');
+    const indexDigest = await sha256(annotation);
+    const manifest = JSON.parse(decoder.decode(image.manifestBytes));
+    manifest.layers[0].annotations = { 'org.artipod.layer-index': indexDigest };
+    image.manifestBytes = encoder.encode(JSON.stringify(manifest));
+    image.manifestDigest = await sha256(image.manifestBytes);
+    const registry = new DirectRegistryTransport({ fetchFn: fakeRegistryFetch(image) });
+    const controller = new AbortController();
+    const transport: OciTransport = {
+      resolve: (ref, opts) => registry.resolve(ref, opts),
+      fetchBlob: (ref, digest, signal) => {
+        if (digest === indexDigest) {
+          controller.abort();
+          return Promise.resolve(annotation);
+        }
+        return registry.fetchBlob(ref, digest, signal);
+      },
+    };
+    const ref = 'fake.test/demo/app:1.0';
+    await expect(pullImage({ store, transport, ref, signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(await store.getRef(ref)).toBeNull();
+    expect(await store.hasBlob(indexDigest)).toBe(false);
   });
 
   it('pulled refs are re-syncable: annotation-referenced index artifacts come along', async () => {

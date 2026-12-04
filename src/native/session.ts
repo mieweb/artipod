@@ -72,7 +72,8 @@ async function checkExistingWorkspace(root: string): Promise<void> {
   }
 }
 
-async function loadRef(args: NativeRunArgs, root: string, cache: string): Promise<void> {
+async function loadRef(args: NativeRunArgs, root: string, cache: string, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
   const name = args.ref!;
   const ref = parseImageRef(name);
   // All fetched/decompressed layers live on the protected backing. The shared
@@ -80,10 +81,13 @@ async function loadRef(args: NativeRunArgs, root: string, cache: string): Promis
   const source = new OciLayoutPodStore(nodePodFs(), resolve(args.store));
   const local = !args.forceRegistry && (await source.getRef(name) ?? await source.getRef(formatImageRef(ref)));
   const transport = local ? storeTransport(source) : new DirectRegistryTransport();
+  // The exact name won the lookup above. Pin it before short-name expansion
+  // can resolve a different local tag. Platform selection may request its own digest.
+  const selected = local ? { ...ref, digest: ref.digest ?? local.manifestDigest } : ref;
   const cacheStore = new OciStore(createNativeWorkspaceFs(cache), { storagePolicy: 'plaintext' });
   await cacheStore.init();
-  const image = await pullImage({ store: cacheStore, transport, ref });
-  await materializeNativeImage(cacheStore, image.manifestDigest, root, args.at ?? '/');
+  const image = await pullImage({ store: cacheStore, transport, ref: selected, signal });
+  await materializeNativeImage(cacheStore, image.manifestDigest, root, args.at ?? '/', signal);
 }
 
 async function discardUnusedPod(work: string, identity: { dev: number; ino: number }, started: boolean, fromImage: boolean): Promise<void> {
@@ -130,7 +134,7 @@ export async function runNativePod(args: NativeRunArgs, resumed: string | null):
         if (args.ref) {
           const cache = join(stage, 'cache');
           await mkdir(cache, { mode: 0o700 });
-          await loadRef(args, work, cache);
+          await loadRef(args, work, cache, controller.signal);
         }
         controller.signal.throwIfAborted();
         if (parent) {

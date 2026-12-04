@@ -1,8 +1,9 @@
 import * as fs from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { configure, fs as zfs, InMemory, umount } from '@zenfs/core';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sha256 } from '../oci/digest.js';
 import { OciStore } from '../oci/store.js';
 import { indexTar } from '../oci/tar.js';
@@ -82,6 +83,20 @@ describe('native OCI image', () => {
     expect(await fs.readFile(join(root, 'a'), 'utf8')).toBe('replacement');
   });
 
+  it.each(['file', 'symlink', 'hardlink'] as const)('keeps lower descendants deleted after an intermediate %s is replaced by a directory', async type => {
+    const digest = await image([
+      { path: 'a/b/old', content: 'lower inode' },
+      { path: 'surviving-link', type: 'hardlink', linkTarget: 'a/b/old' },
+      { path: 'other', content: 'replacement target' },
+    ], [{ path: 'a', type, linkTarget: 'other' }], [
+      { path: 'a', type: 'dir' }, ...(type === 'file' ? [] : [{ path: 'a/b/new', content: 'fresh' }]),
+    ]);
+    await materializeNativeImage(store, digest, root, '/');
+    if (type === 'file') expect(await fs.readdir(join(root, 'a'))).toEqual([]);
+    else expect(await fs.readdir(join(root, 'a/b'))).toEqual(['new']);
+    expect(await fs.readFile(join(root, 'surviving-link'), 'utf8')).toBe('lower inode');
+  });
+
   it('rejects populated and redirected workspaces', async () => {
     const digest = await image([{ path: 'file', content: 'data' }]);
     await fs.writeFile(join(root, 'file'), 'existing');
@@ -97,6 +112,19 @@ describe('native OCI image', () => {
     const digest = await store.putBlob(Buffer.from(JSON.stringify({ config: { digest: config }, layers: [{}] })));
     await expect(materializeNativeImage(store, digest, root, '/')).rejects.toThrow(/layer count/);
     expect(await fs.readdir(root)).toEqual([]);
+  });
+
+  it('removes partially materialized files when cancelled', async () => {
+    const digest = await image([{ path: 'first', content: 'data' }, { path: 'second', content: 'next' }]);
+    await fs.mkdir(join(root, '.artipod'));
+    const controller = new AbortController();
+    const check = controller.signal.throwIfAborted.bind(controller.signal);
+    vi.spyOn(controller.signal, 'throwIfAborted').mockImplementation(() => {
+      if (existsSync(join(root, 'first'))) controller.abort(new Error('cancelled during extraction'));
+      check();
+    });
+    await expect(materializeNativeImage(store, digest, root, '/', controller.signal)).rejects.toThrow(/cancelled during extraction/);
+    expect(await fs.readdir(root)).toEqual(['.artipod']);
   });
 
   it('checks filesystem-equivalent names on the destination volume', async () => {

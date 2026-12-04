@@ -74,8 +74,8 @@ export interface ResolvedManifest {
 }
 
 export interface OciTransport {
-  resolve(ref: ImageRef, opts?: { digest?: Digest }): Promise<ResolvedManifest>;
-  fetchBlob(ref: ImageRef, digest: Digest): Promise<Uint8Array>;
+  resolve(ref: ImageRef, opts?: { digest?: Digest; signal?: AbortSignal }): Promise<ResolvedManifest>;
+  fetchBlob(ref: ImageRef, digest: Digest, signal?: AbortSignal): Promise<Uint8Array>;
 }
 
 const MANIFEST_ACCEPT = [
@@ -113,9 +113,10 @@ export class DirectRegistryTransport implements OciTransport {
     return `${insecure ? 'http' : 'https'}://${host}`;
   }
 
-  private async request(ref: ImageRef, url: string, accept?: string): Promise<Response> {
+  private async request(ref: ImageRef, url: string, accept?: string, signal?: AbortSignal): Promise<Response> {
     const doFetch = (token?: string) =>
       this.fetchFn(this.rewriteUrl(url), {
+        signal,
         headers: {
           ...(accept ? { accept } : {}),
           ...(token ? { authorization: `Bearer ${token}` } : {}),
@@ -126,20 +127,23 @@ export class DirectRegistryTransport implements OciTransport {
     let response = await doFetch(this.tokens.get(cacheKey));
     if (response.status === 401) {
       const challenge = response.headers.get('www-authenticate') ?? '';
-      const token = await this.anonymousToken(challenge);
+      // A challenge body may still be streaming when its headers arrive.
+      await response.body?.cancel();
+      const token = await this.anonymousToken(challenge, signal);
       if (token) {
         this.tokens.set(cacheKey, token);
         response = await doFetch(token);
       }
     }
     if (!response.ok) {
+      await response.body?.cancel();
       throw new Error(`Registry request failed (${response.status} ${response.statusText}): ${url}`);
     }
     return response;
   }
 
   /** Anonymous bearer-token flow: parse the WWW-Authenticate challenge. */
-  private async anonymousToken(challenge: string): Promise<string | null> {
+  private async anonymousToken(challenge: string, signal?: AbortSignal): Promise<string | null> {
     const match = /Bearer\s+(.*)/i.exec(challenge);
     if (!match) return null;
     const params: Record<string, string> = {};
@@ -151,16 +155,19 @@ export class DirectRegistryTransport implements OciTransport {
     const url = new URL(params.realm);
     if (params.service) url.searchParams.set('service', params.service);
     if (params.scope) url.searchParams.set('scope', params.scope);
-    const response = await this.fetchFn(this.rewriteUrl(url.toString()), {});
-    if (!response.ok) return null;
+    const response = await this.fetchFn(this.rewriteUrl(url.toString()), { signal });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return null;
+    }
     const body = (await response.json()) as { token?: string; access_token?: string };
     return body.token ?? body.access_token ?? null;
   }
 
-  async resolve(ref: ImageRef, opts?: { digest?: Digest }): Promise<ResolvedManifest> {
+  async resolve(ref: ImageRef, opts?: { digest?: Digest; signal?: AbortSignal }): Promise<ResolvedManifest> {
     const reference = opts?.digest ?? ref.digest ?? ref.tag ?? 'latest';
     const url = `${this.baseUrl(ref)}/v2/${ref.repo}/manifests/${reference}`;
-    const response = await this.request(ref, url, MANIFEST_ACCEPT);
+    const response = await this.request(ref, url, MANIFEST_ACCEPT, opts?.signal);
     const bytes = new Uint8Array(await response.arrayBuffer());
     const manifestDigest = await sha256(bytes);
     if (isDigest(String(reference)) && manifestDigest !== reference) {
@@ -173,9 +180,9 @@ export class DirectRegistryTransport implements OciTransport {
     return { manifestDigest, mediaType, bytes };
   }
 
-  async fetchBlob(ref: ImageRef, digest: Digest): Promise<Uint8Array> {
+  async fetchBlob(ref: ImageRef, digest: Digest, signal?: AbortSignal): Promise<Uint8Array> {
     const url = `${this.baseUrl(ref)}/v2/${ref.repo}/blobs/${digest}`;
-    const response = await this.request(ref, url);
+    const response = await this.request(ref, url, undefined, signal);
     return new Uint8Array(await response.arrayBuffer());
   }
 }
@@ -222,7 +229,8 @@ export class OciLayoutTransport implements OciTransport {
     return `${this.dir}/blobs/sha256/${digestHex(digest)}`;
   }
 
-  async resolve(ref: ImageRef, opts?: { digest?: Digest }): Promise<ResolvedManifest> {
+  async resolve(ref: ImageRef, opts?: { digest?: Digest; signal?: AbortSignal }): Promise<ResolvedManifest> {
+    opts?.signal?.throwIfAborted();
     let digest = opts?.digest ?? ref.digest;
     let mediaType = 'application/vnd.oci.image.manifest.v1+json';
     if (!digest) {
@@ -237,7 +245,9 @@ export class OciLayoutTransport implements OciTransport {
       digest = found.digest;
       mediaType = found.mediaType;
     }
+    opts?.signal?.throwIfAborted();
     const bytes = await this.fs.readFile(this.blobPath(digest));
+    opts?.signal?.throwIfAborted();
     const manifestDigest = await sha256(bytes);
     if (manifestDigest !== digest) {
       throw new Error(`Layout manifest ${digest} is corrupt (hashes to ${manifestDigest})`);
@@ -245,7 +255,10 @@ export class OciLayoutTransport implements OciTransport {
     return { manifestDigest, mediaType, bytes };
   }
 
-  async fetchBlob(_ref: ImageRef, digest: Digest): Promise<Uint8Array> {
-    return this.fs.readFile(this.blobPath(digest));
+  async fetchBlob(_ref: ImageRef, digest: Digest, signal?: AbortSignal): Promise<Uint8Array> {
+    signal?.throwIfAborted();
+    const bytes = await this.fs.readFile(this.blobPath(digest));
+    signal?.throwIfAborted();
+    return bytes;
   }
 }

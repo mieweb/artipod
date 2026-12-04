@@ -1,11 +1,13 @@
 // Exercise the built CLI on a real protected filesystem with SRT installed.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import * as fs from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { ArtipodWorkspace } from '../dist/checkpoint-workspace.js';
 import { assertProtectedDirectory, createProtectedVolume } from '../dist/native/volume.js';
@@ -75,6 +77,71 @@ test('unsupported native mounts fail before creating a pod', async t => {
   const result = cli(['run', '--runtime', 'srt', '-v', base + ':/work', '-c', 'echo unsafe'], env, { status: 1 });
   assert.match(result.stdout + result.stderr, /single workspace/);
   assert.deepEqual(await fs.readdir(base), []);
+});
+
+test('SRT prefers an exact local example alias before and after importing its expanded ref', async t => {
+  const volume = await createProtectedVolume();
+  t.after(() => volume.close());
+  const offline = join(volume.root, 'offline.mjs');
+  await fs.writeFile(offline, 'globalThis.fetch = () => { throw new Error("unexpected registry fetch for local ref"); };\n');
+  const env = {
+    ARTIPOD_PODS: join(volume.root, 'pods'),
+    ARTIPOD_STORE: join(volume.root, 'store'),
+    NODE_OPTIONS: [process.env.NODE_OPTIONS, '--import=' + pathToFileURL(offline).href].filter(Boolean).join(' '),
+  };
+  const source = join(volume.root, 'source');
+  await fs.mkdir(source);
+  const alias = 'example/report:1';
+  const expanded = 'ghcr.io/mieweb/artipod-examples/report:1';
+  const run = ['run', '--runtime', 'srt', alias, '-c', 'cat origin'];
+  await fs.writeFile(join(source, 'origin'), 'exact alias');
+  cli(['import', source, alias], env);
+  assert.equal(cli(run, env).stdout, 'exact alias');
+
+  await fs.writeFile(join(source, 'origin'), 'expanded ref');
+  cli(['import', source, expanded], env);
+  assert.equal(cli(run, env).stdout, 'exact alias');
+});
+
+test('SIGTERM cancels a stalled registry fetch and removes the staged native pod', async t => {
+  const volume = await createProtectedVolume();
+  t.after(() => volume.close());
+  const pods = join(volume.root, 'pods');
+  // Leave the request unanswered until the CLI signals its own fetch to stop.
+  const registry = createServer();
+  registry.listen(0, '127.0.0.1');
+  await once(registry, 'listening');
+  const ref = `127.0.0.1:${registry.address().port}/pending:1`;
+  const request = once(registry, 'request', { signal: AbortSignal.timeout(30_000) });
+  const child = spawn(process.execPath, [compiledCli, 'run', '--runtime', 'srt', '--registry', ref, '-c', 'exit 0'], {
+    env: { ...process.env, ARTIPOD_PODS: pods, ARTIPOD_STORE: join(volume.root, 'store') },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let diagnostics = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { diagnostics += chunk; });
+  const exit = once(child, 'close');
+  try {
+    const [incoming] = await Promise.race([request, exit.then(() => {
+      throw new Error('CLI exited before requesting the manifest: ' + diagnostics);
+    })]);
+    assert.equal(incoming.url, '/v2/pending/manifests/1');
+    const staged = await fs.readdir(pods);
+    assert.equal(staged.length, 1);
+    assert.match(staged[0], /^\.artipod-srt-/);
+    assert.ok(child.kill('SIGTERM'));
+    const forceKill = setTimeout(() => child.kill('SIGKILL'), 5_000);
+    try {
+      const [code, signal] = await exit;
+      assert.ok(signal === 'SIGTERM' || (signal === null && code !== 0), `failed to cancel cleanly (${code}, ${signal}): ${diagnostics}`);
+    } finally {
+      clearTimeout(forceKill);
+    }
+    assert.deepEqual(await fs.readdir(pods), []);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    registry.closeAllConnections();
+    await Promise.all([exit, new Promise(resolve => registry.close(resolve))]);
+  }
 });
 
 test('a consumer without the optional SDK can run just-bash and receives an explicit SRT error', async t => {

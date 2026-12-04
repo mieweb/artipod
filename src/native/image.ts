@@ -4,7 +4,7 @@ import type { Digest } from '../oci/digest.js';
 import { createNativeWorkspaceFs } from '../oci/node-workspace.js';
 import { loadImageLayers, type ImageManifest } from '../oci/pull.js';
 import type { OciStore } from '../oci/store.js';
-import { whiteoutTarget, type LayerEntry } from '../oci/tar.js';
+import { whiteoutPathFor, whiteoutTarget, type LayerEntry } from '../oci/tar.js';
 import { mergeLayerEntries } from '../oci/view.js';
 
 type ImageEntry = LayerEntry & { layer: number };
@@ -33,6 +33,7 @@ function linkDestination(path: string, target?: string): string {
 }
 
 function orderLayers(layers: LayerEntry[][]): LayerEntry[][] {
+  const lowerParents = new Set<string>();
   return layers.map(layer => {
     const markers: LayerEntry[] = [];
     const content: LayerEntry[] = [];
@@ -47,26 +48,24 @@ function orderLayers(layers: LayerEntry[][]): LayerEntry[][] {
         checkPath(marker.target);
       }
       if (marker) markers.push(entry);
-      else content.push(entry);
+      else {
+        // An archive may omit its directory entries. Replace a formerly
+        // implied directory's whole subtree in this layer, before any future
+        // layer can recreate that directory and expose the old children.
+        if (entry.type !== 'dir' && lowerParents.has(entry.path)) {
+          markers.push({ ...entry, path: whiteoutPathFor(entry.path) });
+        }
+        content.push(entry);
+      }
+    }
+    for (const entry of content) {
+      for (let parent = posix.dirname(entry.path); parent !== '/' && !lowerParents.has(parent); parent = posix.dirname(parent)) {
+        lowerParents.add(parent);
+      }
     }
     // Whiteouts apply to lower layers even when the tar lists the marker last.
     return [...markers, ...content];
   });
-}
-
-/** An upper file can replace a directory that the lower tar only implied. */
-function imageView(layers: LayerEntry[][]): Map<string, ImageEntry> {
-  const { entries } = mergeLayerEntries(layers);
-  for (const [path, entry] of entries) {
-    for (let parent = posix.dirname(path); parent !== '/'; parent = posix.dirname(parent)) {
-      const ancestor = entries.get(parent);
-      if (ancestor && ancestor.type !== 'dir' && ancestor.layer > entry.layer) {
-        entries.delete(path);
-        break;
-      }
-    }
-  }
-  return entries;
 }
 
 /** A tar hardlink retains its inode when a later layer replaces/removes its target. */
@@ -82,7 +81,7 @@ function hardlinkResolver(layers: LayerEntry[][], final: Map<string, ImageEntry>
       seen.add(key);
       let view = views.get(entry.layer);
       if (!view) {
-        view = imageView(layers.slice(0, entry.layer + 1));
+        view = mergeLayerEntries(layers.slice(0, entry.layer + 1)).entries;
         views.set(entry.layer, view);
       }
       const source = view.get(target);
@@ -96,19 +95,21 @@ function hardlinkResolver(layers: LayerEntry[][], final: Map<string, ImageEntry>
 }
 
 /** The caller exclusively owns a fresh native workspace on its protected volume. */
-export async function materializeNativeImage(store: OciStore, digest: Digest, root: string, at: string): Promise<{ at: string; files: number }> {
+export async function materializeNativeImage(store: OciStore, digest: Digest, root: string, at: string, signal?: AbortSignal): Promise<{ at: string; files: number }> {
+  signal?.throwIfAborted();
   checkPath(at);
   const workspace = await fs.lstat(root);
   if (!workspace.isDirectory()) throw new Error('Native image requires a real workspace directory');
   const existing = await fs.readdir(root, { withFileTypes: true });
   if (existing.some(entry => entry.name !== '.artipod' || !entry.isDirectory())) throw new Error('Native image requires a fresh workspace');
   const manifest = JSON.parse(new TextDecoder().decode(await store.getBlob(digest))) as ImageManifest;
-  const { layers: unordered, layerBytes } = await loadImageLayers(store, digest);
+  const { layers: unordered, layerBytes } = await loadImageLayers(store, digest, signal);
+  signal?.throwIfAborted();
   if (!Array.isArray(manifest.layers) || manifest.layers.length !== unordered.length) {
     throw new Error('Image layer count does not match its config');
   }
   const layers = orderLayers(unordered);
-  const entries = imageView(layers);
+  const entries = mergeLayerEntries(layers).entries;
   const resolveHardlink = hardlinkResolver(layers, entries);
   const directories = new Set<string>();
   const sources = new Map<string, ImageEntry>();
@@ -154,6 +155,7 @@ export async function materializeNativeImage(store: OciStore, digest: Digest, ro
     const names = new Set([...directories, ...sources.keys(), ...symlinks.keys(), ...targetNames]);
     await createNativeWorkspaceFs(root).validateSnapshotPaths!([...names]);
     for (const directory of [...directories].sort((a, b) => a.length - b.length)) {
+      signal?.throwIfAborted();
       const dest = join(root, directory);
       await fs.mkdir(dest, { mode: 0o700 });
       recordCreated(directory);
@@ -161,6 +163,7 @@ export async function materializeNativeImage(store: OciStore, digest: Digest, ro
     }
     const firstName = new Map<string, string>();
     for (const [name, source] of sources) {
+      signal?.throwIfAborted();
       const dest = join(root, name);
       const inode = `${source.layer}:${source.path}`;
       const previous = firstName.get(inode);
@@ -171,7 +174,7 @@ export async function materializeNativeImage(store: OciStore, digest: Digest, ro
         const handle = await fs.open(dest, 'wx', 0o600);
         recordCreated(name);
         try {
-          await handle.writeFile(layerBytes[source.layer].subarray(source.offset, source.offset + source.size));
+          await handle.writeFile(layerBytes[source.layer].subarray(source.offset, source.offset + source.size), { signal });
           await handle.chmod(source.mode & 0o777);
         } finally { await handle.close(); }
         firstName.set(inode, dest);
@@ -179,14 +182,17 @@ export async function materializeNativeImage(store: OciStore, digest: Digest, ro
     }
     // All writes through directory paths finish before any archive symlink exists.
     for (const [name, target] of symlinks) {
+      signal?.throwIfAborted();
       await fs.symlink(target, join(root, name));
       recordCreated(name);
     }
     for (const directory of [...directories].sort((a, b) => b.length - a.length)) {
+      signal?.throwIfAborted();
       const imageName = '/' + posix.relative(at, directory);
       const entry = entries.get(imageName);
       if (entry?.type === 'dir') await fs.chmod(join(root, directory), entry.mode & 0o777);
     }
+    signal?.throwIfAborted();
     return { at, files: sources.size + symlinks.size };
   } catch (error) {
     for (const directory of createdDirectories) await fs.chmod(directory, 0o700);
