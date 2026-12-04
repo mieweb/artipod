@@ -22,6 +22,31 @@ Native shell commands return their exit codes. The Artipod verbs available insid
 
 In an interactive session, Ctrl+C interrupts the foreground command and returns to Bash. On macOS, Bash uses basic terminal line input and disables the `fg` and `bg` job-control commands. Linux uses `/usr/bin/script` from util-linux for the interactive terminal.
 
+## Linux agent tools over a virtual pod
+
+A Node host can run the agent's Bash tool with SRT and keep the file tools on the same virtual filesystem. Pass a sandbox rooted at the authorized workspace and an existing protected directory owned by the host or root. The following example assumes `pod` has opened its synchronized basis at `/project`.
+
+```js
+import { createNativePodShell } from '@artipod/core/native';
+import { createSandboxTools } from '@artipod/core/agent';
+
+const shell = createNativePodShell(pod.createSandbox({ confineTo: '/project' }), {
+  root: '/srv/pods',
+});
+try {
+  const tools = createSandboxTools(shell);
+  const result = await tools.get('bash').execute({ command: 'python3 count_rows.py data.csv' });
+  await pod.pushBasis();
+  console.log(result.content);
+} finally {
+  shell.dispose();
+}
+```
+
+Each `shell.exec(command, { signal })` starts Bash in a fresh private checkout of the supplied virtual root. It returns `{ stdout, stderr, exitCode }` after applying regular-file and directory changes to the virtual filesystem. A nonzero shell exit still imports completed writes. Startup failures, cancellation and timeouts throw. The host owns access decisions, serializes other writers, and pushes its project ref after reconciliation. If a virtual filesystem write or cleanup fails, discard the uncommitted overlay before accepting more work.
+
+The defaults are 30 seconds per command, 4,096 entries, 64 MiB of file data, and 32 KiB of captured output per stream. Hosts can set `timeoutMs`, `maxEntries`, and `maxBytes`. Use a short protected root path to leave room for SRT's Unix sockets. The host filesystem quota also bounds scratch and command output files while Bash is running. Links and special files produce a tool error. Commands start at the checkout root with fresh shell state. This API supports Linux because the PID namespace retires native descendants before reconciliation. Losing the parent process or worker thread cancels the command and retires its checkout.
+
 ## Host requirements
 
 Use Node.js 22.12 or later. Install the CLI and its optional native runtime in the same project, then use `npx artipod` to select that installation.

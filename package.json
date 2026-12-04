@@ -25,6 +25,10 @@
       "types": "./dist/sandbox/index.d.ts",
       "default": "./dist/sandbox/index.js"
     },
+    "./native": {
+      "types": "./dist/native/pod-shell.d.ts",
+      "node": "./dist/native/pod-shell.js"
+    },
     "./proc": {
       "types": "./dist/proc/index.d.ts",
       "default": "./dist/proc/index.js"
