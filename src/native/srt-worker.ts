@@ -1,10 +1,11 @@
 // Private CLI supervisor. Only its parent sends commands or changes the lifetime.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { access, lstat, realpath, writeFile } from 'node:fs/promises';
+import { access, realpath } from 'node:fs/promises';
 import { constants } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createSocketRelay } from './socket-relay.js';
 import type { SrtSocketEndpoint } from './runner.js';
 import type { Readable } from 'node:stream';
 import { SandboxManager, type SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
@@ -36,30 +37,6 @@ function stop(): void {
   }
 }
 
-/** Build the relay in the host-owned control directory outside the writable checkout. */
-async function unixRelay({ socketPath, port }: SrtSocketEndpoint, applyPath: string) {
-  if (process.platform !== 'linux' || !Number.isSafeInteger(port) || port < 1024 || port > 65535 ||
-      !/^\/[A-Za-z0-9_./-]+$/.test(socketPath) || await realpath(socketPath) !== socketPath) {
-    throw new Error('Invalid native socket endpoint');
-  }
-  const socket = await lstat(socketPath);
-  const parent = await lstat(dirname(socketPath));
-  const uid = process.getuid!();
-  if (!socket.isSocket() || socket.uid !== uid || (socket.mode & 0o777) !== 0o600 ||
-      !parent.isDirectory() || parent.uid !== uid || (parent.mode & 0o077) !== 0) {
-    throw new Error('Native socket endpoint requires a private host-owned socket and directory');
-  }
-  await access('/usr/bin/socat');
-  const relay = join(dirname(temporary), 'apply-relay');
-  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
-  await writeFile(relay, [
-    '#!/bin/sh',
-    '/usr/bin/socat TCP4-LISTEN:' + port + ',bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:' + quote(socketPath) + ' >/dev/null 2>&1 &',
-    'exec ' + quote(applyPath) + ' "$@"', '',
-  ].join('\n'), { mode: 0o500, flag: 'wx' });
-  return relay;
-}
-
 async function run(command?: string, endpoint?: SrtSocketEndpoint): Promise<number> {
   const darwin = process.platform === 'darwin';
   if (!darwin && process.platform !== 'linux') throw new Error('SRT requires macOS or Linux.');
@@ -77,7 +54,7 @@ async function run(command?: string, endpoint?: SrtSocketEndpoint): Promise<numb
     const applyPath = fileURLToPath(new URL('../vendor/seccomp/' + process.arch + '/apply-seccomp', packageEntry));
     await access(applyPath);
     if (endpoint) {
-      const relay = await unixRelay(endpoint, applyPath);
+      const relay = await createSocketRelay(endpoint, applyPath, dirname(temporary));
       systemPaths.push(relay, endpoint.socketPath);
       seccomp = { applyPath: relay };
     } else {

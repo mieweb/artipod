@@ -113,7 +113,8 @@ test('a lost worker terminates its native command and retires its protected chec
 test('only the opted-in command receives the private socket endpoint', { skip: !linux }, async t => {
   const directory = await checkedRoot(t);
   const socketPath = join(directory, 'reader.sock');
-  const server = createServer(socket => { socket.end('scoped'); });
+  let connections = 0;
+  const server = createServer(socket => { connections++; socket.end('scoped'); });
   server.listen(socketPath);
   await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
@@ -124,6 +125,11 @@ test('only the opted-in command receives the private socket endpoint', { skip: !
   const result = await scoped.exec(command);
   assert.equal(result.exitCode, 0, result.stderr);
   assert.equal(result.stdout.trim(), 'scoped');
+  assert.equal(connections, 1, 'readiness must not open the host socket');
+  // The sandbox's own HTTP proxy already holds this port.
+  const collision = createNativePodShell(pod, { root: directory, endpoint: { port: 3128, socketPath } });
+  await assert.rejects(collision.exec('touch ran'), /Shell relay failed to listen on 127\.0\.0\.1:3128/);
+  await assert.rejects(pod.zfs.promises.stat('/ran'), { code: 'ENOENT' });
   const ordinary = createNativePodShell(pod, { root: directory });
   assert.notEqual((await ordinary.exec(command)).exitCode, 0);
 });
