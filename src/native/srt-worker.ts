@@ -3,8 +3,10 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { access, realpath } from 'node:fs/promises';
 import { constants } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createSocketRelay } from './socket-relay.js';
+import type { SrtSocketEndpoint } from './runner.js';
 import type { Readable } from 'node:stream';
 import { SandboxManager, type SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
 
@@ -35,13 +37,14 @@ function stop(): void {
   }
 }
 
-async function run(command?: string): Promise<number> {
+async function run(command?: string, endpoint?: SrtSocketEndpoint): Promise<number> {
   const darwin = process.platform === 'darwin';
   if (!darwin && process.platform !== 'linux') throw new Error('SRT requires macOS or Linux.');
   const literal = (path: string) => ({ path, literal: true as const });
   const systemPaths = ['/usr/bin', '/usr/sbin', '/usr/lib', '/usr/libexec', '/usr/share', '/bin', '/sbin'];
   let seccomp: { applyPath: string } | undefined;
   if (darwin) {
+    if (endpoint) throw new Error('Native socket endpoints require Linux network namespaces');
     await access('/usr/bin/sandbox-exec');
     systemPaths.push('/System/Library', '/Library/Developer/CommandLineTools/usr/bin',
       '/Library/Developer/CommandLineTools/Library/Frameworks', '/dev/null', '/dev/tty',
@@ -50,7 +53,13 @@ async function run(command?: string): Promise<number> {
     const packageEntry = import.meta.resolve('@anthropic-ai/sandbox-runtime');
     const applyPath = fileURLToPath(new URL('../vendor/seccomp/' + process.arch + '/apply-seccomp', packageEntry));
     await access(applyPath);
-    seccomp = { applyPath };
+    if (endpoint) {
+      const relay = await createSocketRelay(endpoint, applyPath, dirname(temporary));
+      systemPaths.push(relay, endpoint.socketPath);
+      seccomp = { applyPath: relay };
+    } else {
+      seccomp = { applyPath };
+    }
     systemPaths.push('/lib', '/lib64', '/usr/lib64', '/etc/alternatives', '/etc/ld.so.cache', applyPath);
   }
   const readable: string[] = [];
@@ -154,8 +163,8 @@ if (process.send) {
   process.once('message', async (message: unknown) => {
     try {
       if (!message || typeof message !== 'object') throw new Error('SRT startup interrupted.');
-      const { command, confirmExit } = message as { command?: string; confirmExit?: boolean };
-      const code = await run(command);
+      const { command, confirmExit, endpoint } = message as { command?: string; confirmExit?: boolean; endpoint?: SrtSocketEndpoint };
+      const code = await run(command, endpoint);
       process.exitCode = code;
       // The embedding host reconciles pod writes only after the workload and
       // native isolation teardown both completed. Process exit alone could

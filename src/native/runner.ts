@@ -21,7 +21,14 @@ export function requireSrt(): void {
   }
 }
 
+export interface SrtSocketEndpoint {
+  socketPath: string;
+  port: number;
+}
+
 export interface SrtShellOptions {
+  /** Available only when supplied by the embedding host, never read from a command. */
+  endpoint?: SrtSocketEndpoint;
   /** A private directory on the protected volume, outside the mounted pod tree. */
   scratchDirectory: string;
   signal?: AbortSignal;
@@ -104,7 +111,7 @@ export async function runSrtShell(workspace: string, command: string | undefined
         worker.once(options.onOutput ? 'close' : 'exit', (code: number | null, signal: NodeJS.Signals | null) =>
           resolve(code ?? (signal ? 128 + constants.signals[signal] : 1)));
       });
-      worker.send({ command, confirmExit: !!options.onOutput }, (error) => { if (error && worker.connected) cancel(); });
+      worker.send({ command, confirmExit: !!options.onOutput, endpoint: options.endpoint }, (error) => { if (error && worker.connected) cancel(); });
       if (options.signal?.aborted) cancel();
       const status = await exit;
       if (options.onOutput && started && completedCode !== status) {
