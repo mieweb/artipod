@@ -2,12 +2,15 @@ import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { isAbsolute } from 'node:path';
 import type { Sandbox, SandboxExecOptions, SandboxExecResult } from '../sandbox/types.js';
+import type { SrtSocketEndpoint } from './runner.js';
 import type { ShellReply, ShellRequest } from './pod-shell-worker.js';
 import { withNativeProjectTree } from './project-tree.js';
 
 export interface NativePodShellOptions {
   /** Existing Linux directory on an Artipod-verified protected filesystem. */
   root: string;
+  /** Host-owned Unix socket exposed on one loopback port inside the isolated network namespace. */
+  endpoint?: SrtSocketEndpoint;
   /** Deadline per command, including checkout and reconciliation. Default 30 seconds. */
   timeoutMs?: number;
   /** Maximum staged or returned tree size. Defaults are 4096 entries and 64 MiB. */
@@ -42,7 +45,7 @@ async function execute(sandbox: Sandbox, options: NativePodShellOptions, command
     if (!('directory' in ready)) throw new Error('The native checkout did not open');
     const result = await withNativeProjectTree(sandbox.zfs, ready.directory, async () => {
       const response = receive();
-      send({ command });
+      send({ command, endpoint: options.endpoint });
       const result = await response;
       if (!('result' in result)) throw new Error('The native pod command did not return a result');
       return result.result;
@@ -76,7 +79,7 @@ export function createNativePodShell(sandbox: Sandbox, options: NativePodShellOp
   for (const limit of [options.maxBytes, options.maxEntries]) {
     if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) throw new Error('Invalid native shell tree limit');
   }
-  const config = { ...options };
+  const config = { ...options, endpoint: options.endpoint && { ...options.endpoint } };
   const lifetime = new AbortController();
   let busy = false;
   return {

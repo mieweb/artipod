@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
-import { fork } from 'node:child_process';
+import { execFile, fork, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { access, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
+import { createSocketRelay } from '../dist/native/socket-relay.js';
 import { configure, fs, InMemory } from '@zenfs/core';
 import { createZenFsPod } from '@artipod/core';
 import { createNativePodShell } from '@artipod/core/native';
@@ -178,3 +182,161 @@ test('a lost worker terminates its native command and retires its protected chec
   } finally { await worker.terminate(); }
   await waitFor(async () => !(await readdir(working)).length);
 });
+
+test('only the opted-in command receives the private socket endpoint', { skip: !linux }, async t => {
+  const directory = await checkedRoot(t);
+  const socketPath = join(directory, 'reader.sock');
+  let connections = 0;
+  const server = createServer(socket => { connections++; socket.end('scoped'); });
+  server.listen(socketPath);
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await chmod(socketPath, 0o600);
+  const pod = await sandbox();
+  const command = 'exec 9<>/dev/tcp/127.0.0.1/13306 || exit 1; cat <&9';
+  const scoped = createNativePodShell(pod, { root: directory, endpoint: { port: 13306, socketPath } });
+  const result = await scoped.exec(command);
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.stdout.trim(), 'scoped');
+  assert.equal(connections, 1, 'readiness must not open the host socket');
+  for (const port of [1080, 3128]) {
+    const reserved = createNativePodShell(pod, { root: directory, endpoint: { port, socketPath } });
+    await assert.rejects(reserved.exec('touch ran'), new RegExp(`Port ${port} is reserved`));
+  }
+  await assert.rejects(pod.zfs.promises.stat('/ran'), { code: 'ENOENT' });
+  const ordinary = createNativePodShell(pod, { root: directory });
+  assert.notEqual((await ordinary.exec(command)).exitCode, 0);
+});
+
+test('a conflicting listener cannot acknowledge startup for the native relay', { skip: !linux }, async t => {
+  // Outside a fresh network namespace we can deliberately occupy the port.
+  const occupied = createServer();
+  occupied.listen(0, '127.0.0.1');
+  await once(occupied, 'listening');
+  t.after(() => new Promise(resolve => occupied.close(resolve)));
+  const directory = await mkdtemp(join(tmpdir(), 'artipod-relay-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const socketPath = join(directory, 'service.sock');
+  const upstream = createServer();
+  upstream.listen(socketPath);
+  await once(upstream, 'listening');
+  t.after(() => new Promise(resolve => upstream.close(resolve)));
+  await chmod(socketPath, 0o600);
+
+  const relay = await createSocketRelay({ socketPath, port: occupied.address().port }, '/bin/sh', directory);
+  const marker = join(directory, 'agent-started');
+  await assert.rejects(promisify(execFile)(relay, ['-c', 'touch "$1"', 'sh', marker], { timeout: 5000 }), {
+    code: 125, stderr: /Shell relay failed to listen/,
+  });
+  await assert.rejects(access(marker), { code: 'ENOENT' });
+});
+
+test('unsafe endpoint metadata prevents the pod command from running', { skip: !linux }, async t => {
+  const working = await checkedRoot(t);
+  const directory = await mkdtemp(join(working, 's-'));
+  const pod = await sandbox();
+  t.after(() => pod.dispose());
+  const marker = 'endpoint-command-started';
+  async function expectRejection(socketPath, reason) {
+    const shell = createNativePodShell(pod, { root: working, endpoint: { port: 13306, socketPath } });
+    await assert.rejects(shell.exec(`touch ${marker}`), reason);
+    await assert.rejects(pod.zfs.promises.stat('/' + marker), { code: 'ENOENT' });
+  }
+
+  const privateSocketRequired = /requires a private host-owned socket and directory/;
+  const regularFile = join(directory, 'file');
+  await writeFile(regularFile, '', { mode: 0o600 });
+  await expectRejection(regularFile, privateSocketRequired);
+
+  const socketPath = join(directory, 'service.sock');
+  const server = createServer();
+  server.listen(socketPath);
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await chmod(socketPath, 0o600);
+  const alias = join(directory, 'alias');
+  await symlink(socketPath, alias);
+  await expectRejection(alias, /Invalid native socket endpoint/);
+
+  await chmod(socketPath, 0o660);
+  await expectRejection(socketPath, privateSocketRequired);
+  await chmod(socketPath, 0o600);
+  for (const mode of [0o710, 0o701]) {
+    await chmod(directory, mode);
+    await expectRejection(socketPath, privateSocketRequired);
+  }
+});
+
+for (const shutdown of ['cancellation', 'worker loss']) {
+  test(`an active scoped relay retires on ${shutdown}`, { skip: !linux, timeout: 25000 }, async t => {
+    const working = await checkedRoot(t);
+    const socketPath = join(await checkedRoot(t), 'service.sock');
+    const deadline = AbortSignal.timeout(12000);
+    // SO_PEERCRED identifies this connection's socat child in the host PID namespace.
+    const service = spawn('/usr/bin/python3', ['-I', '-u', '-c', `
+import os, socket, struct, sys
+with socket.socket(socket.AF_UNIX) as server:
+    server.bind(sys.argv[1])
+    os.chmod(sys.argv[1], 0o600)
+    server.listen()
+    print('listening')
+    peer, _ = server.accept()
+    with peer, peer.makefile('rb') as stream:
+        assert stream.readline() == b'ready\\n'
+        print(struct.unpack('3i', peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0])
+        assert stream.read(1) == b''
+        print('closed')
+`, socketPath], { stdio: ['ignore', 'pipe', 'inherit'] });
+    t.after(() => service.kill());
+    const records = createInterface({ input: service.stdout, signal: deadline })[Symbol.asyncIterator]();
+    assert.equal((await records.next()).value, 'listening');
+
+    const source = `
+      import { parentPort, workerData } from 'node:worker_threads';
+      import { createNativePodShell } from ${JSON.stringify(import.meta.resolve('@artipod/core/native'))};
+      import { createSandbox } from ${JSON.stringify(import.meta.resolve('@artipod/core/sandbox'))};
+      import { configure, InMemory, fs } from ${JSON.stringify(import.meta.resolve('@zenfs/core'))};
+      await configure({ mounts: { '/': InMemory } });
+      const shell = createNativePodShell(createSandbox({ zfs: fs, cwd: '/' }), workerData);
+      const controller = new AbortController();
+      parentPort.once('message', () => controller.abort());
+      try {
+        await shell.exec('exec 9<>/dev/tcp/127.0.0.1/13306 || exit 1; echo ready >&9; read -r reply <&9', { signal: controller.signal });
+        parentPort.postMessage('completed');
+      } catch (error) {
+        parentPort.postMessage(error.name);
+      } finally { shell.dispose(); parentPort.close(); }
+    `;
+    const worker = new Worker(new URL('data:text/javascript,' + encodeURIComponent(source)), {
+      workerData: { root: working, endpoint: { port: 13306, socketPath } },
+    });
+    try {
+      const child = Number((await records.next()).value);
+      assert.ok(Number.isInteger(child) && child > 0, 'service must observe the live relay');
+      const status = await readFile(`/proc/${child}/status`, 'utf8');
+      const listener = Number(status.match(/^PPid:\s+(\d+)$/m)[1]);
+      const namespacePath = pid => `/proc/${pid}/ns/net`;
+      const namespace = await readlink(namespacePath(child));
+      assert.equal(await readlink(namespacePath(listener)), namespace);
+      assert.notEqual(await readlink(namespacePath('self')), namespace);
+
+      if (shutdown === 'cancellation') {
+        const result = once(worker, 'message', { signal: deadline });
+        worker.postMessage('cancel');
+        assert.deepEqual(await result, ['AbortError']);
+      } else {
+        await worker.terminate();
+      }
+      assert.equal((await records.next()).value, 'closed');
+      await waitFor(async () => {
+        for (const pid of [listener, child]) {
+          try { if (await readlink(namespacePath(pid)) === namespace) return false; }
+          catch (error) { if (error.code !== 'ENOENT') throw error; }
+        }
+        return !(await readdir(working)).length;
+      });
+    } finally {
+      await worker.terminate();
+    }
+  });
+}
