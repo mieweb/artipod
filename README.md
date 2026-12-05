@@ -179,6 +179,8 @@ npx artipod run -it --runtime srt reports:latest
 
 SRT runs the host's programs in a confined shell on macOS or Linux. Artipod materializes the OCI layers on verified protected storage. The interactive command keeps the workspace and prints its pod ID for the next session. [Native shell setup and storage requirements](docs/srt.md)
 
+Linux Node hosts can give `createSandboxTools` a native Bash over an existing virtual pod using `createNativePodShell` from `@artipod/core/native`. [Programmatic pod execution](docs/srt.md#linux-agent-tools-over-a-virtual-pod)
+
 ### An agent working inside a pod (✅ `@artipod/core/agent`)
 
 ```ts

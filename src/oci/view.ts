@@ -131,7 +131,7 @@ export class OciViewFS extends IndexFS {
     for (const [path, entry] of view.entries) {
       ensureDir(dirOf(path));
       if (entry.type === 'dir') {
-        entries[path] = { mode: constants.S_IFDIR | (entry.mode & S_MASK || 0o755), size: 0, mtimeMs: entry.mtimeMs };
+        entries[path] = { mode: constants.S_IFDIR | (entry.mode & S_MASK), size: 0, mtimeMs: entry.mtimeMs };
       } else if (entry.type === 'symlink') {
         const target = entry.linkTarget ?? '';
         entries[path] = { mode: constants.S_IFLNK | 0o777, size: target.length, mtimeMs: entry.mtimeMs };
@@ -139,7 +139,7 @@ export class OciViewFS extends IndexFS {
       } else {
         const resolved = entry.type === 'hardlink' ? resolveHardlink(entry) : entry;
         entries[path] = {
-          mode: constants.S_IFREG | (entry.mode & S_MASK || 0o644),
+          mode: constants.S_IFREG | (entry.mode & S_MASK),
           size: resolved.size,
           mtimeMs: entry.mtimeMs,
         };

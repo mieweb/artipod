@@ -136,18 +136,17 @@ async function commonAncestor(
 }
 
 interface PathRegister {
-  /** Winning file entry (never a whiteout). */
+  /** Winning entry (never a whiteout). */
   entry: LayerEntry & { layer: number };
   descriptor: ImageManifest['layers'][number];
   diffId: string;
-  /** Reusable as-is only when its layer holds exactly this file. */
-  soleFileInLayer: boolean;
+  soleEntryInLayer: boolean;
   mtimeMs: number;
   actor: string;
 }
 
 interface HeadView {
-  files: Map<string, PathRegister>;
+  entries: Map<string, PathRegister>;
   /** path → whiteout stamp (ms) for clocked deletions. */
   whiteouts: Map<string, number>;
   manifest: ImageManifest;
@@ -184,21 +183,19 @@ async function loadHeadView(store: PodStore, digest: Digest, cache: Manifests): 
   });
 
   const merged = mergeLayerEntries(perLayer);
-  const files = new Map<string, PathRegister>();
-  const fileCount = perLayer.map((entries) => entries.filter((e) => e.type !== 'dir' && !whiteoutTarget(e.path)).length);
+  const entries = new Map<string, PathRegister>();
   for (const [path, entry] of merged.entries) {
-    if (entry.type === 'dir') continue;
     const layer = manifest.layers[entry.layer];
-    files.set(path, {
+    entries.set(path, {
       entry,
       descriptor: layer,
       diffId: diffIds[entry.layer] ?? '',
-      soleFileInLayer: fileCount[entry.layer] === 1,
+      soleEntryInLayer: perLayer[entry.layer].length === 1,
       mtimeMs: entry.mtimeMs || Number(layer.annotations?.[ANNOTATION_MTIME] ?? 0),
       actor: layer.annotations?.[ANNOTATION_ACTOR] ?? '',
     });
   }
-  return { files, whiteouts, manifest };
+  return { entries, whiteouts, manifest };
 }
 
 const sameEntry = (a: PathRegister, b: PathRegister) =>
@@ -242,7 +239,7 @@ export async function mergeHeads(
 
   const ancestorDigest = await commonAncestor(store, headA, headB, cache, maxWalk);
   const [viewA, viewB] = await Promise.all([loadHeadView(store, headA, cache), loadHeadView(store, headB, cache)]);
-  const base = ancestorDigest ? await loadHeadView(store, ancestorDigest, cache) : { files: new Map<string, PathRegister>() };
+  const base = ancestorDigest ? await loadHeadView(store, ancestorDigest, cache) : { entries: new Map<string, PathRegister>() };
 
   const mergerGlobs = Object.keys(options.mergers ?? {});
   const lwwPaths: string[] = [];
@@ -261,10 +258,10 @@ export async function mergeHeads(
   /** Deletion clock: whiteout stamp when present, else 0 (unclocked absence). */
   const deletionStamp = (view: HeadView, path: string): number => view.whiteouts.get(path) ?? 0;
 
-  const paths = new Set<string>([...viewA.files.keys(), ...viewB.files.keys()]);
+  const paths = new Set<string>([...viewA.entries.keys(), ...viewB.entries.keys()]);
   for (const path of [...paths].sort()) {
-    const a = viewA.files.get(path);
-    const b = viewB.files.get(path);
+    const a = viewA.entries.get(path);
+    const b = viewB.entries.get(path);
     if (a && b) {
       if (sameEntry(a, b)) {
         // Same blob, but each head's DESCRIPTOR carries its own annotations
@@ -277,7 +274,7 @@ export async function mergeHeads(
         // `**/x` also matches root-level `x` (the `**/` form needs a literal slash)
         (g) => pathGlobMatch(g, path) || (g.startsWith('**/') && pathGlobMatch(g.slice(3), path)),
       );
-      if (glob) {
+      if (glob && a.entry.type === 'file' && b.entry.type === 'file') {
         const [bytesA, bytesB] = await Promise.all([fileBytes(store, a), fileBytes(store, b)]);
         // Symmetric argument order: the register order is canonical, not A/B.
         const [first, second] = newerOf(a, b) === a ? [bytesB, bytesA] : [bytesA, bytesB];
@@ -299,7 +296,7 @@ export async function mergeHeads(
     // Present on one side only: added there, or deleted on the other.
     const present = (a ?? b)!;
     const otherView = a ? viewB : viewA;
-    const inBase = base.files.get(path);
+    const inBase = base.entries.get(path);
     if (!inBase) {
       winners.set(path, { reg: present, mtimeMs: present.mtimeMs, actor: present.actor, mode: present.entry.mode });
       continue;
@@ -315,7 +312,26 @@ export async function mergeHeads(
     if (stamp > 0) lwwPaths.push(path);
   }
 
-  // Build the merged manifest: canonical path order, one layer per file.
+  // A newer descendant can survive a deletion that won for its unchanged
+  // parent. Retain explicit ancestor metadata from the surviving tree so the
+  // view does not synthesize a more permissive directory around that child.
+  const ancestors = new Set<string>();
+  for (const path of winners.keys()) {
+    for (let end = path.lastIndexOf('/'); end > 0; end = path.lastIndexOf('/', end - 1)) {
+      const parent = path.slice(0, end);
+      if (ancestors.has(parent)) break;
+      ancestors.add(parent);
+    }
+  }
+  for (const path of ancestors) {
+    if (winners.has(path)) continue;
+    const reg = viewA.entries.get(path) ?? viewB.entries.get(path);
+    if (reg?.entry.type === 'dir') {
+      winners.set(path, { reg, mtimeMs: reg.mtimeMs, actor: reg.actor, mode: reg.entry.mode });
+    }
+  }
+
+  // Build the merged manifest: canonical path order, one layer per entry.
   const layers: ImageManifest['layers'] = [];
   const diffIds: string[] = [];
   const putIfAbsent = async (bytes: Uint8Array, digest: Digest) => {
@@ -328,16 +344,17 @@ export async function mergeHeads(
   };
 
   for (const [path, winner] of [...winners.entries()].sort(([x], [y]) => (x < y ? -1 : 1))) {
-    if (winner.reg && winner.reg.soleFileInLayer && winner.reg.entry.type === 'file' && winner.reg.diffId) {
-      // Zero-copy: reference the existing per-file layer.
+    if (winner.reg?.soleEntryInLayer && (winner.reg.entry.type === 'file' || winner.reg.entry.type === 'dir') && winner.reg.diffId) {
+      // The layer already represents exactly this entry.
       layers.push(winner.reg.descriptor);
       diffIds.push(winner.reg.diffId);
       continue;
     }
-    // Fresh per-file layer: content merge output, or a winner split out of a multi-file layer.
-    const bytes = winner.bytes ?? (await fileBytes(store, winner.reg!));
+    // Store merged content or split the winning entry out of its original layer.
+    const type = winner.reg?.entry.type === 'dir' ? 'dir' : 'file';
+    const bytes = type === 'dir' ? undefined : winner.bytes ?? (await fileBytes(store, winner.reg!));
     const built = await buildFileLayer(
-      [{ path, type: 'file', content: bytes, mode: winner.mode ?? 0o644, mtimeMs: winner.mtimeMs }],
+      [{ path, type, content: bytes, mode: winner.mode, mtimeMs: winner.mtimeMs }],
       { path, mtimeMs: winner.mtimeMs, actor: winner.actor },
     );
     await putIfAbsent(built.compressed, built.layerDigest);

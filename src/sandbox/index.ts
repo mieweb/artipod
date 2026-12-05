@@ -169,7 +169,9 @@ export function createSandbox(opts: CreateSandboxOptions): Sandbox {
       ...(execOpts?.signal ? { signal: execOpts.signal } : {}),
     });
 
+  const notifyExecChanges = () => opts.events?.emit('fs:changed', { origin: 'exec' });
   const sandbox: Sandbox = {
+    notifyExecChanges,
     async exec(line: string, execOpts?: SandboxExecOptions) {
       // Transient execs (tab completion) must not disturb the snapshot.
       const live = !execOpts?.transient;
@@ -205,7 +207,7 @@ export function createSandbox(opts: CreateSandboxOptions): Sandbox {
         notices.push(...((await opts.hooks?.afterExec?.()) ?? []));
         opts.events?.emit('exec:end', { line, exitCode: r.exitCode, durationMs: Date.now() - startedAt });
         // Coarse by contract: a shell line can touch anything.
-        opts.events?.emit('fs:changed', { origin: 'exec' });
+        notifyExecChanges();
       }
       const stderr = notices.length ? `${r.stderr}${notices.join('\n')}\n` : r.stderr;
       return { stdout: r.stdout, stderr, exitCode: r.exitCode };
