@@ -45,7 +45,10 @@ export { makeProcessCommands } from './process-command.js';
 // App-facing sandbox infrastructure: storage backends, git ops + auth.
 export * from './storage.js';
 export { encryptedMount, type EncryptedFsOptions } from './encrypted-fs.js';
-export { encryptedStoreMount, type EncryptedStoreBacking, type EncryptedStoreMountOptions } from './encrypted-store.js';
+export { encryptedStoreMount, type EncryptedStoreBacking, type EncryptedStoreMountOptions, type EncryptedStoreFileSystem } from './encrypted-store.js';
+export { directoryStore, directoryMount } from './directory-store.js';
+export { openBrowserVault, browserVaultRequired, createBrowserVaultAdapters, resetBrowserVault } from './browser-vault.js';
+export type { BrowserVault, BrowserVaultAdapters, BrowserVaultControl, BrowserVaultLegacySource, BrowserVaultResetAdapters, BrowserVaultResetResult } from './browser-vault.js';
 export { createIngest } from './ingest.js';
 export type { Ingest, IngestData, IngestOptions, IngestPutResult, IngestResult, IngestWriter } from './ingest.js';
 export { createGitOps, getAuthor, setAuthor, setCorsProxy, getCorsProxy } from './git.js';
@@ -166,7 +169,9 @@ export function createSandbox(opts: CreateSandboxOptions): Sandbox {
       ...(execOpts?.signal ? { signal: execOpts.signal } : {}),
     });
 
+  const notifyExecChanges = () => opts.events?.emit('fs:changed', { origin: 'exec' });
   const sandbox: Sandbox = {
+    notifyExecChanges,
     async exec(line: string, execOpts?: SandboxExecOptions) {
       // Transient execs (tab completion) must not disturb the snapshot.
       const live = !execOpts?.transient;
@@ -202,7 +207,7 @@ export function createSandbox(opts: CreateSandboxOptions): Sandbox {
         notices.push(...((await opts.hooks?.afterExec?.()) ?? []));
         opts.events?.emit('exec:end', { line, exitCode: r.exitCode, durationMs: Date.now() - startedAt });
         // Coarse by contract: a shell line can touch anything.
-        opts.events?.emit('fs:changed', { origin: 'exec' });
+        notifyExecChanges();
       }
       const stderr = notices.length ? `${r.stderr}${notices.join('\n')}\n` : r.stderr;
       return { stdout: r.stdout, stderr, exitCode: r.exitCode };

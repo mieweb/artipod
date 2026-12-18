@@ -4,7 +4,6 @@ on:
   push:
     branches: [ main, develop ]
   pull_request:
-    branches: [ main, develop ]
 
 jobs:
   build:
@@ -15,7 +14,7 @@ jobs:
 
     strategy:
       matrix:
-        node-version: [20.x, 22.x]
+        node-version: [22.x, 26.x]
 
     steps:
     - uses: actions/checkout@v7
@@ -44,7 +43,7 @@ jobs:
     # Keep coverage available even when the external reporting service is down.
     - name: Save coverage report
       uses: actions/upload-artifact@v7
-      if: matrix.node-version == '20.x'
+      if: matrix.node-version == '22.x'
       with:
         name: core-coverage
         path: coverage/lcov.info
@@ -53,7 +52,9 @@ jobs:
 
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v7
-      if: matrix.node-version == '20.x'
+      if: matrix.node-version == '22.x'
+      # Coverage reporting is advisory, including uploader startup/network errors.
+      continue-on-error: true
       with:
         use_oidc: true
         # Use the official PyPI distribution while cli.codecov.io's download
@@ -65,6 +66,53 @@ jobs:
         name: codecov-umbrella
         fail_ci_if_error: false
 
+  native-srt:
+    name: Native SRT (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 22.x
+        cache: npm
+    - name: Install the Linux sandbox prerequisites
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends apparmor bubblewrap ripgrep socat
+        # Ubuntu restricts user namespaces. Authorize bubblewrap on this disposable
+        # runner if the distribution profile already present doesn't allow it.
+        if ! bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc /bin/true; then
+          cat > "$RUNNER_TEMP/artipod-bwrap.apparmor" <<'PROFILE'
+        abi <abi/4.0>,
+        include <tunables/global>
+        /usr/bin/bwrap flags=(unconfined) {
+          userns,
+        }
+        PROFILE
+          sudo apparmor_parser -r "$RUNNER_TEMP/artipod-bwrap.apparmor"
+          bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc /bin/true
+        fi
+        # SRT's Unix proxy sockets must fit in sockaddr_un.sun_path.
+        mountpoint=$(mktemp -d /tmp/as.XXXXXX)
+        sudo mount -t tmpfs -o "noswap,size=256m,mode=0700,uid=$(id -u),gid=$(id -g)" tmpfs "$mountpoint"
+        echo "ARTIPOD_SRT_TMPDIR=$mountpoint" >> "$GITHUB_ENV"
+    - run: npm ci
+    - name: Run native shell, OCI, storage, and checkpoint tests
+      run: |
+        npx --no-install vitest run src/native/image.test.ts src/native/volume.test.ts src/native/mount-path.test.ts
+        node --test --test-concurrency=1 test/srt-runner.test.js test/srt-cli.test.js test/native-pod-shell.test.js
+    - name: Unmount the Linux test filesystem
+      if: always() && runner.os == 'Linux' && env.ARTIPOD_SRT_TMPDIR != ''
+      run: sudo umount "$ARTIPOD_SRT_TMPDIR"
+
   spa-app:
     runs-on: ubuntu-latest
     defaults:
@@ -74,10 +122,10 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Use Node.js 20.x
+    - name: Use Node.js 22.x
       uses: actions/setup-node@v7
       with:
-        node-version: 20.x
+        node-version: 22.x
 
     # file:../.. runs the core's prepare (tsc) — its devDeps must exist first
     - name: Install core dependencies
@@ -85,6 +133,9 @@ jobs:
       working-directory: .
 
     - name: Install dependencies
+      # Browser builds use the bundled CPU/WebAssembly runtimes.
+      env:
+        ONNXRUNTIME_NODE_INSTALL: skip
       run: npm ci
 
     - name: Lint
@@ -99,3 +150,84 @@ jobs:
     # export:static carries the struct-minify + baked-version assertions
     - name: Static export (with assertions)
       run: npm run export:static
+
+  browser-storage:
+    name: Encrypted browser storage
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v7
+
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 22.x
+        cache: npm
+        cache-dependency-path: |
+          package-lock.json
+          examples/artipod-spa/package-lock.json
+
+    - name: Install core and SPA dependencies
+      env:
+        ONNXRUNTIME_NODE_INSTALL: skip
+      run: |
+        npm ci
+        npm ci --prefix examples/artipod-spa
+
+    - name: Build the browser app
+      run: npm run build:ui
+
+    - name: Install the pinned browser test runtime
+      run: |
+        npm install --prefix "$RUNNER_TEMP/artipod-browser-tests" --no-save --package-lock=false playwright@1.62.1
+        "$RUNNER_TEMP/artipod-browser-tests/node_modules/.bin/playwright" install --with-deps chromium
+
+    - name: Verify encrypted storage and migration in Chromium
+      env:
+        PLAYWRIGHT_MODULE_PATH: ${{ runner.temp }}/artipod-browser-tests/node_modules/playwright
+        BASE_URL: http://127.0.0.1:2786
+      run: |
+        probe_dir=$(mktemp -d "$RUNNER_TEMP/artipod-browser-data.XXXXXX")
+        ARTIPOD_UI_DIR="$PWD/dist-ui" node dist/cli.js serve --port 2786 \
+          --store "$probe_dir/store" --authority "$probe_dir/authority" --encrypt --no-exec \
+          > "$RUNNER_TEMP/artipod-browser-server.log" 2>&1 &
+        server_pid=$!
+        trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+        for attempt in $(seq 1 40); do
+          if curl --fail --silent --max-time 2 "$BASE_URL/api/keys" > /dev/null; then break; fi
+          sleep 0.5
+        done
+        curl --fail --silent --max-time 2 "$BASE_URL/api/keys" > /dev/null || { cat "$RUNNER_TEMP/artipod-browser-server.log"; exit 1; }
+        node examples/artipod-spa/scripts/verify-vault-migration.mjs
+        node examples/artipod-spa/scripts/verify-encrypted-storage.mjs
+
+    - name: Save browser server diagnostics
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: encrypted-browser-server-log
+        path: ${{ runner.temp }}/artipod-browser-server.log
+        if-no-files-found: ignore
+
+  storage-consumer:
+    name: Packed public storage consumer
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 22.x
+        cache: npm
+    - run: npm ci
+    - name: Install the pinned browser test runtime
+      run: |
+        npm install --prefix "$RUNNER_TEMP/artipod-storage-tests" --no-save --package-lock=false playwright@1.62.1
+        "$RUNNER_TEMP/artipod-storage-tests/node_modules/.bin/playwright" install --with-deps chromium
+    - name: Verify the published package in Node and Chromium
+      env:
+        PLAYWRIGHT_MODULE_PATH: ${{ runner.temp }}/artipod-storage-tests/node_modules/playwright
+      run: npm run test:storage-consumer

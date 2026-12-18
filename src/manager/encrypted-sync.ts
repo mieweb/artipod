@@ -6,7 +6,7 @@
  * holders can even enumerate the image. Every hop is digest-verified.
  */
 import { sha256, isDigest, type Digest } from '../oci/digest.js';
-import { decryptBlob, encryptBlob } from '../oci/cipher.js';
+import { decryptBlob, encryptBlob, ENCRYPTED_LAYER_MEDIA_TYPE } from '../oci/cipher.js';
 import { gunzip, isGzip } from '../oci/gzip.js';
 import { indexTar } from '../oci/tar.js';
 import type { ImageManifest } from '../oci/pull.js';
@@ -100,9 +100,26 @@ export async function pullEncryptedRef(relay: PodStore, dst: OciStore, ref: stri
     moved++;
     movedBytes += cipherBytes.length;
   }
-  await dst.putRef(ref, envelope.manifestDigest, envelope.mediaType);
   await indexPulledImage(dst, envelope.manifestDigest);
+  await dst.putRef(ref, envelope.manifestDigest, envelope.mediaType);
   return { ref, moved, skipped, movedBytes };
+}
+
+/** Encrypted volumes may contain opaque data or an ordinary tar. The ustar
+ * magic is optional in legacy tar; its header checksum distinguishes either format. */
+function hasTarHeader(bytes: Uint8Array): boolean {
+  if (bytes.length < 512) return false;
+  const checksum = String.fromCharCode(...bytes.subarray(148, 156)).replace(/^[\0 ]+|[\0 ]+$/g, '');
+  if (!/^[0-7]+$/.test(checksum)) return false;
+  let unsigned = 0;
+  let signed = 0;
+  for (let i = 0; i < 512; i++) {
+    const byte = i >= 148 && i < 156 ? 0x20 : bytes[i];
+    unsigned += byte;
+    signed += byte < 128 ? byte : byte - 256;
+  }
+  const expected = parseInt(checksum, 8);
+  return expected === unsigned || expected === signed;
 }
 
 /** Post-pull twin/index build — what pullImage does inline — so the pulled
@@ -117,15 +134,26 @@ async function indexPulledImage(store: OciStore, manifestDigest: Digest): Promis
   const diffIds = config.rootfs?.diff_ids ?? config.diff_ids ?? [];
   for (const [i, layer] of manifest.layers.entries()) {
     const bytes = await store.getBlob(layer.digest);
-    const uncompressed = isGzip(bytes) ? await gunzip(bytes) : bytes;
-    const diffId = await sha256(uncompressed);
     const expected = diffIds[i];
+    const custom = layer.mediaType === ENCRYPTED_LAYER_MEDIA_TYPE;
+    // A matching plaintext diff ID declares these exact volume bytes, even
+    // if the opaque payload incidentally starts with a gzip signature.
+    const compressed = isGzip(bytes) && (!custom || expected !== layer.digest);
+    let uncompressed = bytes;
+    if (compressed) {
+      try { uncompressed = await gunzip(bytes); }
+      catch (error) {
+        if (!custom || (expected && isDigest(expected))) throw error;
+      }
+    }
+    const diffId = await sha256(uncompressed);
     if (expected && isDigest(expected) && expected !== diffId) {
       throw new Error(`layer ${i} diff ID mismatch after decrypt: config says ${expected}, content is ${diffId}`);
     }
-    if (!(await store.hasUncompressed(diffId))) {
-      await store.putUncompressed(diffId, uncompressed);
-      await store.putLayerIndex(diffId, indexTar(uncompressed));
-    }
+    const entries = custom && !hasTarHeader(uncompressed) ? [] : indexTar(uncompressed);
+    // Parse before publishing either derivative. Rebuild the v1 index even
+    // when a previous interrupted pull left a verified twin without an index.
+    await store.putLayerIndex(diffId, entries);
+    if (!(await store.hasUncompressed(diffId))) await store.putUncompressed(diffId, uncompressed);
   }
 }

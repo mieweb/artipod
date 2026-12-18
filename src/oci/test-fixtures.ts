@@ -8,6 +8,10 @@ export interface TarSpec {
   path: string;
   content?: string;
   type?: 'file' | 'dir' | 'symlink' | 'hardlink';
+  /** An explicit tar header flag for archive types the normal writer cannot emit. */
+  typeflag?: string;
+  /** A ustar size placeholder for a member whose size comes from a PAX header. */
+  headerSize?: number;
   linkTarget?: string;
   mode?: number;
   /** Force a PAX extended header carrying the path. */
@@ -70,7 +74,7 @@ export function makeTar(specs: TarSpec[]): Uint8Array {
 
     const typeflag = type === 'dir' ? '5' : type === 'symlink' ? '2' : type === 'hardlink' ? '1' : '0';
     const name = spec.pax ? 'truncated' : spec.path;
-    parts.push(header(name, content.length, typeflag, mode, spec.linkTarget ?? ''));
+    parts.push(header(name, spec.headerSize ?? content.length, spec.typeflag ?? typeflag, mode, spec.linkTarget ?? ''));
     if (content.length) {
       const padded = new Uint8Array(pad512(content.length));
       padded.set(content);

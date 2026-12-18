@@ -21,24 +21,33 @@
  * content merger touches (or group layers that must split).
  */
 
-import { sha256, isDigest, type Digest } from '../oci/digest.js';
-import { gunzip, isGzip } from '../oci/gzip.js';
-import { indexTar, parseLayerIndexArtifact, whiteoutTarget, ANNOTATION_LAYER_INDEX, type LayerEntry } from '../oci/tar.js';
+import { sha256, isDigest, type Digest } from "../oci/digest.js";
+import { gunzip, isGzip } from "../oci/gzip.js";
+import {
+  indexTar,
+  parseLayerIndexArtifact,
+  whiteoutTarget,
+  ANNOTATION_LAYER_INDEX,
+  type LayerEntry,
+} from "../oci/tar.js";
 import {
   buildFileLayer,
   ANNOTATION_ACTOR,
   ANNOTATION_MTIME,
   ANNOTATION_PARENTS,
-} from '../oci/file-layer.js';
-import { mergeLayerEntries } from '../oci/view.js';
-import type { ImageManifest } from '../oci/pull.js';
-import type { PodStore } from './pod-store.js';
-import { pathGlobMatch } from './hydration.js';
+} from "../oci/file-layer.js";
+import { mergeLayerEntries } from "../oci/view.js";
+import type { ImageManifest } from "../oci/pull.js";
+import type { PodStore } from "./pod-store.js";
+import { pathGlobMatch } from "./hydration.js";
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
-export type ContentMerger = (a: Uint8Array, b: Uint8Array) => Uint8Array | Promise<Uint8Array>;
+export type ContentMerger = (
+  a: Uint8Array,
+  b: Uint8Array,
+) => Uint8Array | Promise<Uint8Array>;
 
 export interface MergeOptions {
   /** D9: first glob matching a conflicting path merges CONTENT instead of LWW. */
@@ -50,7 +59,7 @@ export interface MergeOptions {
 export interface MergeResult {
   manifestDigest: Digest;
   /** 'a' / 'b' = fast-forward (one head already contains the other). */
-  kind: 'a' | 'b' | 'merged';
+  kind: "a" | "b" | "merged";
   /** Conflicting paths resolved by LWW. */
   lwwPaths: string[];
   /** Conflicting paths resolved by a D9 content merger. */
@@ -59,10 +68,16 @@ export interface MergeResult {
 
 type Manifests = Map<string, ImageManifest>;
 
-async function loadManifest(store: PodStore, digest: Digest, cache: Manifests): Promise<ImageManifest> {
+async function loadManifest(
+  store: PodStore,
+  digest: Digest,
+  cache: Manifests,
+): Promise<ImageManifest> {
   const hit = cache.get(digest);
   if (hit) return hit;
-  const manifest = JSON.parse(decoder.decode(await store.getBlob(digest))) as ImageManifest;
+  const manifest = JSON.parse(
+    decoder.decode(await store.getBlob(digest)),
+  ) as ImageManifest;
   cache.set(digest, manifest);
   return manifest;
 }
@@ -117,7 +132,10 @@ async function commonAncestor(
       if (depths.has(digest)) continue;
       depths.set(digest, depth);
       try {
-        for (const parent of parentsOf(await loadManifest(store, digest, cache))) queue.push([parent, depth + 1]);
+        for (const parent of parentsOf(
+          await loadManifest(store, digest, cache),
+        ))
+          queue.push([parent, depth + 1]);
       } catch {
         // unreadable manifest ends the branch
       }
@@ -130,34 +148,39 @@ async function commonAncestor(
     const other = db.get(digest);
     if (other === undefined) continue;
     const worst = Math.max(depth, other);
-    if (!best || worst < best.depth) best = { digest: digest as Digest, depth: worst };
+    if (!best || worst < best.depth)
+      best = { digest: digest as Digest, depth: worst };
   }
   return best?.digest ?? null;
 }
 
 interface PathRegister {
-  /** Winning file entry (never a whiteout). */
+  /** Winning entry (never a whiteout). */
   entry: LayerEntry & { layer: number };
-  descriptor: ImageManifest['layers'][number];
+  descriptor: ImageManifest["layers"][number];
   diffId: string;
-  /** Reusable as-is only when its layer holds exactly this entry. */
-  soleFileInLayer: boolean;
+  soleEntryInLayer: boolean;
   mtimeMs: number;
   actor: string;
 }
 
 interface HeadView {
-  files: Map<string, PathRegister>;
+  entries: Map<string, PathRegister>;
   /** path → whiteout stamp (ms) for clocked deletions. */
   whiteouts: Map<string, number>;
   manifest: ImageManifest;
 }
 
-async function layerEntriesFor(store: PodStore, layer: ImageManifest['layers'][number]): Promise<LayerEntry[]> {
+async function layerEntriesFor(
+  store: PodStore,
+  layer: ImageManifest["layers"][number],
+): Promise<LayerEntry[]> {
   const indexDigest = layer.annotations?.[ANNOTATION_LAYER_INDEX];
   if (indexDigest && isDigest(indexDigest)) {
     try {
-      return parseLayerIndexArtifact(decoder.decode(await store.getBlob(indexDigest))).entries;
+      return parseLayerIndexArtifact(
+        decoder.decode(await store.getBlob(indexDigest)),
+      ).entries;
     } catch {
       // fall through to the blob
     }
@@ -166,56 +189,69 @@ async function layerEntriesFor(store: PodStore, layer: ImageManifest['layers'][n
   return indexTar(isGzip(compressed) ? await gunzip(compressed) : compressed);
 }
 
-async function loadHeadView(store: PodStore, digest: Digest, cache: Manifests): Promise<HeadView> {
+async function loadHeadView(
+  store: PodStore,
+  digest: Digest,
+  cache: Manifests,
+): Promise<HeadView> {
   const manifest = await loadManifest(store, digest, cache);
-  const config = JSON.parse(decoder.decode(await store.getBlob(manifest.config.digest))) as {
+  const config = JSON.parse(
+    decoder.decode(await store.getBlob(manifest.config.digest)),
+  ) as {
     rootfs?: { diff_ids?: string[] };
   };
   const diffIds = config.rootfs?.diff_ids ?? [];
   const perLayer: LayerEntry[][] = [];
-  for (const layer of manifest.layers) perLayer.push(await layerEntriesFor(store, layer));
+  for (const layer of manifest.layers)
+    perLayer.push(await layerEntriesFor(store, layer));
 
   const whiteouts = new Map<string, number>();
   perLayer.forEach((entries) => {
     for (const e of entries) {
       const wh = whiteoutTarget(e.path);
-      if (wh && wh.kind === 'delete') whiteouts.set(wh.target, Math.max(whiteouts.get(wh.target) ?? 0, e.mtimeMs));
+      if (wh && wh.kind === "delete")
+        whiteouts.set(
+          wh.target,
+          Math.max(whiteouts.get(wh.target) ?? 0, e.mtimeMs),
+        );
     }
   });
 
   const merged = mergeLayerEntries(perLayer);
-  const files = new Map<string, PathRegister>();
-  const fileCount = perLayer.map((entries) => entries.filter((e) => e.type !== 'dir' && !whiteoutTarget(e.path)).length);
-  const entryCount = perLayer.map((entries) => entries.filter((e) => !whiteoutTarget(e.path)).length);
+  const entries = new Map<string, PathRegister>();
   for (const [path, entry] of merged.entries) {
-    // A directory joins the merge only as its layer's sole entry, the form the
-    // overlay push gives a directory that replaced or re-created a path.
-    if (entry.type === 'dir' && entryCount[entry.layer] !== 1) continue;
     const layer = manifest.layers[entry.layer];
-    files.set(path, {
+    entries.set(path, {
       entry,
       descriptor: layer,
-      diffId: diffIds[entry.layer] ?? '',
-      soleFileInLayer: (entry.type === 'dir' ? entryCount : fileCount)[entry.layer] === 1,
-      mtimeMs: entry.mtimeMs || Number(layer.annotations?.[ANNOTATION_MTIME] ?? 0),
-      actor: layer.annotations?.[ANNOTATION_ACTOR] ?? '',
+      diffId: diffIds[entry.layer] ?? "",
+      soleEntryInLayer: perLayer[entry.layer].length === 1,
+      mtimeMs:
+        entry.mtimeMs || Number(layer.annotations?.[ANNOTATION_MTIME] ?? 0),
+      actor: layer.annotations?.[ANNOTATION_ACTOR] ?? "",
     });
   }
-  return { files, whiteouts, manifest };
+  return { entries, whiteouts, manifest };
 }
 
 const sameEntry = (a: PathRegister, b: PathRegister) =>
-  a.descriptor.digest === b.descriptor.digest && a.entry.offset === b.entry.offset && a.entry.size === b.entry.size;
+  a.descriptor.digest === b.descriptor.digest &&
+  a.entry.offset === b.entry.offset &&
+  a.entry.size === b.entry.size;
 
 /** Symmetric total order on registers: (mtime, actor, layerDigest, offset). */
 function newerOf(a: PathRegister, b: PathRegister): PathRegister {
   if (a.mtimeMs !== b.mtimeMs) return a.mtimeMs > b.mtimeMs ? a : b;
   if (a.actor !== b.actor) return a.actor > b.actor ? a : b;
-  if (a.descriptor.digest !== b.descriptor.digest) return a.descriptor.digest > b.descriptor.digest ? a : b;
+  if (a.descriptor.digest !== b.descriptor.digest)
+    return a.descriptor.digest > b.descriptor.digest ? a : b;
   return a.entry.offset >= b.entry.offset ? a : b;
 }
 
-async function fileBytes(store: PodStore, reg: PathRegister): Promise<Uint8Array> {
+async function fileBytes(
+  store: PodStore,
+  reg: PathRegister,
+): Promise<Uint8Array> {
   const compressed = await store.getBlob(reg.descriptor.digest);
   const tar = isGzip(compressed) ? await gunzip(compressed) : compressed;
   return tar.subarray(reg.entry.offset, reg.entry.offset + reg.entry.size);
@@ -235,17 +271,44 @@ export async function mergeHeads(
 ): Promise<MergeResult> {
   const maxWalk = options.maxWalk ?? 1024;
   const cache: Manifests = new Map();
-  if (headA === headB) return { manifestDigest: headA, kind: 'a', lwwPaths: [], contentMergedPaths: [] };
+  if (headA === headB)
+    return {
+      manifestDigest: headA,
+      kind: "a",
+      lwwPaths: [],
+      contentMergedPaths: [],
+    };
   if (await isAncestor(store, headB, headA, cache, maxWalk)) {
-    return { manifestDigest: headA, kind: 'a', lwwPaths: [], contentMergedPaths: [] };
+    return {
+      manifestDigest: headA,
+      kind: "a",
+      lwwPaths: [],
+      contentMergedPaths: [],
+    };
   }
   if (await isAncestor(store, headA, headB, cache, maxWalk)) {
-    return { manifestDigest: headB, kind: 'b', lwwPaths: [], contentMergedPaths: [] };
+    return {
+      manifestDigest: headB,
+      kind: "b",
+      lwwPaths: [],
+      contentMergedPaths: [],
+    };
   }
 
-  const ancestorDigest = await commonAncestor(store, headA, headB, cache, maxWalk);
-  const [viewA, viewB] = await Promise.all([loadHeadView(store, headA, cache), loadHeadView(store, headB, cache)]);
-  const base = ancestorDigest ? await loadHeadView(store, ancestorDigest, cache) : { files: new Map<string, PathRegister>() };
+  const ancestorDigest = await commonAncestor(
+    store,
+    headA,
+    headB,
+    cache,
+    maxWalk,
+  );
+  const [viewA, viewB] = await Promise.all([
+    loadHeadView(store, headA, cache),
+    loadHeadView(store, headB, cache),
+  ]);
+  const base = ancestorDigest
+    ? await loadHeadView(store, ancestorDigest, cache)
+    : { entries: new Map<string, PathRegister>() };
 
   const mergerGlobs = Object.keys(options.mergers ?? {});
   const lwwPaths: string[] = [];
@@ -262,42 +325,59 @@ export async function mergeHeads(
   const winners = new Map<string, Winner>();
 
   /** Deletion clock: whiteout stamp when present, else 0 (unclocked absence). */
-  const deletionStamp = (view: HeadView, path: string): number => view.whiteouts.get(path) ?? 0;
+  const deletionStamp = (view: HeadView, path: string): number =>
+    view.whiteouts.get(path) ?? 0;
 
-  const paths = new Set<string>([...viewA.files.keys(), ...viewB.files.keys()]);
+  const paths = new Set<string>([
+    ...viewA.entries.keys(),
+    ...viewB.entries.keys(),
+  ]);
   for (const path of [...paths].sort()) {
-    const a = viewA.files.get(path);
-    const b = viewB.files.get(path);
+    const a = viewA.entries.get(path);
+    const b = viewB.entries.get(path);
     if (a && b) {
       if (sameEntry(a, b)) {
         // Same blob, but each head's DESCRIPTOR carries its own annotations
         // (actor etc.) — pick by the canonical order so A,B ≡ B,A.
         const pick = newerOf(a, b);
-        winners.set(path, { reg: pick, mtimeMs: pick.mtimeMs, actor: pick.actor, mode: pick.entry.mode });
+        winners.set(path, {
+          reg: pick,
+          mtimeMs: pick.mtimeMs,
+          actor: pick.actor,
+          mode: pick.entry.mode,
+        });
         continue;
       }
-      const glob =
-        a.entry.type !== 'dir' &&
-        b.entry.type !== 'dir' &&
-        mergerGlobs.find(
-          // `**/x` also matches root-level `x` (the `**/` form needs a literal slash)
-          (g) => pathGlobMatch(g, path) || (g.startsWith('**/') && pathGlobMatch(g.slice(3), path)),
-        );
-      if (glob) {
-        const [bytesA, bytesB] = await Promise.all([fileBytes(store, a), fileBytes(store, b)]);
+      const glob = mergerGlobs.find(
+        // `**/x` also matches root-level `x` (the `**/` form needs a literal slash)
+        (g) =>
+          pathGlobMatch(g, path) ||
+          (g.startsWith("**/") && pathGlobMatch(g.slice(3), path)),
+      );
+      if (glob && a.entry.type === "file" && b.entry.type === "file") {
+        const [bytesA, bytesB] = await Promise.all([
+          fileBytes(store, a),
+          fileBytes(store, b),
+        ]);
         // Symmetric argument order: the register order is canonical, not A/B.
-        const [first, second] = newerOf(a, b) === a ? [bytesB, bytesA] : [bytesA, bytesB];
+        const [first, second] =
+          newerOf(a, b) === a ? [bytesB, bytesA] : [bytesA, bytesB];
         const merged = await options.mergers![glob](first, second);
         winners.set(path, {
           bytes: merged,
           mtimeMs: Math.max(a.mtimeMs, b.mtimeMs),
-          actor: [a.actor, b.actor].sort().join('+'),
+          actor: [a.actor, b.actor].sort().join("+"),
           mode: newerOf(a, b).entry.mode,
         });
         contentMergedPaths.push(path);
       } else {
         const win = newerOf(a, b);
-        winners.set(path, { reg: win, mtimeMs: win.mtimeMs, actor: win.actor, mode: win.entry.mode });
+        winners.set(path, {
+          reg: win,
+          mtimeMs: win.mtimeMs,
+          actor: win.actor,
+          mode: win.entry.mode,
+        });
         lwwPaths.push(path);
       }
       continue;
@@ -305,9 +385,14 @@ export async function mergeHeads(
     // Present on one side only: added there, or deleted on the other.
     const present = (a ?? b)!;
     const otherView = a ? viewB : viewA;
-    const inBase = base.files.get(path);
+    const inBase = base.entries.get(path);
     if (!inBase) {
-      winners.set(path, { reg: present, mtimeMs: present.mtimeMs, actor: present.actor, mode: present.entry.mode });
+      winners.set(path, {
+        reg: present,
+        mtimeMs: present.mtimeMs,
+        actor: present.actor,
+        mode: present.entry.mode,
+      });
       continue;
     }
     // Deleted on the other side. Untouched-vs-delete → delete; edit-vs-delete → clocks.
@@ -317,16 +402,25 @@ export async function mergeHeads(
       if (stamp > 0 || edited) lwwPaths.push(path); // deletion wins — path stays absent
       continue;
     }
-    winners.set(path, { reg: present, mtimeMs: present.mtimeMs, actor: present.actor, mode: present.entry.mode });
+    winners.set(path, {
+      reg: present,
+      mtimeMs: present.mtimeMs,
+      actor: present.actor,
+      mode: present.entry.mode,
+    });
     if (stamp > 0) lwwPaths.push(path);
   }
 
   // A path won by a file drops whatever the other side put beneath it, as a
   // file layer over a directory does in the merged view.
   const underFile = (path: string): boolean => {
-    for (let slash = path.lastIndexOf('/'); slash > 0; slash = path.lastIndexOf('/', slash - 1)) {
+    for (
+      let slash = path.lastIndexOf("/");
+      slash > 0;
+      slash = path.lastIndexOf("/", slash - 1)
+    ) {
       const ancestor = winners.get(path.slice(0, slash));
-      if (ancestor && ancestor.reg?.entry.type !== 'dir') return true;
+      if (ancestor && ancestor.reg?.entry.type !== "dir") return true;
     }
     return false;
   };
@@ -337,8 +431,36 @@ export async function mergeHeads(
   }
   lwwPaths.sort();
 
-  // Build the merged manifest: canonical path order, one layer per file.
-  const layers: ImageManifest['layers'] = [];
+  // A newer descendant can survive a deletion that won for its unchanged
+  // parent. Retain explicit ancestor metadata from the surviving tree so the
+  // view does not synthesize a more permissive directory around that child.
+  const ancestors = new Set<string>();
+  for (const path of winners.keys()) {
+    for (
+      let end = path.lastIndexOf("/");
+      end > 0;
+      end = path.lastIndexOf("/", end - 1)
+    ) {
+      const parent = path.slice(0, end);
+      if (ancestors.has(parent)) break;
+      ancestors.add(parent);
+    }
+  }
+  for (const path of ancestors) {
+    if (winners.has(path)) continue;
+    const reg = viewA.entries.get(path) ?? viewB.entries.get(path);
+    if (reg?.entry.type === "dir") {
+      winners.set(path, {
+        reg,
+        mtimeMs: reg.mtimeMs,
+        actor: reg.actor,
+        mode: reg.entry.mode,
+      });
+    }
+  }
+
+  // Build the merged manifest: canonical path order, one layer per entry.
+  const layers: ImageManifest["layers"] = [];
   const diffIds: string[] = [];
   const putIfAbsent = async (bytes: Uint8Array, digest: Digest) => {
     if (!(await store.hasBlob(digest))) await store.putBlob(bytes, digest);
@@ -349,18 +471,35 @@ export async function mergeHeads(
     putLayerIndex?: (d: Digest, e: LayerEntry[]) => Promise<void>;
   };
 
-  for (const [path, winner] of [...winners.entries()].sort(([x], [y]) => (x < y ? -1 : 1))) {
-    const type = winner.reg?.entry.type === 'dir' ? 'dir' : 'file';
-    if (winner.reg && winner.reg.soleFileInLayer && winner.reg.entry.type === type && winner.reg.diffId) {
-      // Zero-copy: reference the existing per-path layer.
+  for (const [path, winner] of [...winners.entries()].sort(([x], [y]) =>
+    x < y ? -1 : 1,
+  )) {
+    if (
+      winner.reg?.soleEntryInLayer &&
+      (winner.reg.entry.type === "file" || winner.reg.entry.type === "dir") &&
+      winner.reg.diffId
+    ) {
+      // The layer already represents exactly this entry.
       layers.push(winner.reg.descriptor);
       diffIds.push(winner.reg.diffId);
       continue;
     }
-    // Fresh per-path layer: content merge output, or a winner split out of a multi-entry layer.
-    const bytes = type === 'dir' ? new Uint8Array(0) : (winner.bytes ?? (await fileBytes(store, winner.reg!)));
+    // Store merged content or split the winning entry out of its original layer.
+    const type = winner.reg?.entry.type === "dir" ? "dir" : "file";
+    const bytes =
+      type === "dir"
+        ? undefined
+        : (winner.bytes ?? (await fileBytes(store, winner.reg!)));
     const built = await buildFileLayer(
-      [{ path, type, content: bytes, mode: winner.mode ?? (type === 'dir' ? 0o755 : 0o644), mtimeMs: winner.mtimeMs }],
+      [
+        {
+          path,
+          type,
+          content: bytes,
+          mode: winner.mode,
+          mtimeMs: winner.mtimeMs,
+        },
+      ],
       { path, mtimeMs: winner.mtimeMs, actor: winner.actor },
     );
     await putIfAbsent(built.compressed, built.layerDigest);
@@ -372,18 +511,25 @@ export async function mergeHeads(
   }
 
   const config = encoder.encode(
-    JSON.stringify({ artipod: { formatVersion: 1, publishedFrom: 'merge' }, rootfs: { type: 'layers', diff_ids: diffIds } }),
+    JSON.stringify({
+      artipod: { formatVersion: 1, publishedFrom: "merge" },
+      rootfs: { type: "layers", diff_ids: diffIds },
+    }),
   );
   const configDigest = await sha256(config);
   await putIfAbsent(config, configDigest);
 
   const manifest: ImageManifest = {
     schemaVersion: 2,
-    mediaType: 'application/vnd.oci.image.manifest.v1+json',
-    config: { mediaType: 'application/vnd.oci.image.config.v1+json', digest: configDigest, size: config.length },
+    mediaType: "application/vnd.oci.image.manifest.v1+json",
+    config: {
+      mediaType: "application/vnd.oci.image.config.v1+json",
+      digest: configDigest,
+      size: config.length,
+    },
     layers,
     annotations: {
-      [ANNOTATION_ACTOR]: 'merge',
+      [ANNOTATION_ACTOR]: "merge",
       // Sorted parents keep merge(A,B) byte-identical to merge(B,A).
       [ANNOTATION_PARENTS]: JSON.stringify([headA, headB].sort()),
     },
@@ -391,5 +537,5 @@ export async function mergeHeads(
   const manifestBytes = encoder.encode(JSON.stringify(manifest));
   const manifestDigest = await sha256(manifestBytes);
   await putIfAbsent(manifestBytes, manifestDigest);
-  return { manifestDigest, kind: 'merged', lwwPaths, contentMergedPaths };
+  return { manifestDigest, kind: "merged", lwwPaths, contentMergedPaths };
 }

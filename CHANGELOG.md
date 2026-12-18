@@ -5,6 +5,102 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Linux agent hosts can run native Bash against a mounted virtual pod with
+  `createNativePodShell` from `@artipod/core/native`. Commands share file
+  updates with the pod's existing agent tools. [Native pod shell API](docs/srt.md#linux-agent-tools-over-a-virtual-pod)
+
+## [0.14.0] - 2026-12-03
+
+### Added
+
+- `artipod run --runtime srt` launches native host Bash on macOS and Linux.
+  Run a command with `-c` or start an interactive shell with `-it`. OCI refs
+  open as writable workspaces on verified protected storage. Native Python
+  and other installed system tools can read and modify those files.
+  See [native shell execution](docs/srt.md) for platform requirements.
+
+### Changed
+
+- Node.js 22 or later is now required (`engines` `>=22.0.0`); Node 20 reached
+  end-of-life in April 2026. ZenFS 2.5 and its `utilium` 3 dependency need Node
+  22, and CI now tests Node 22 and 26.
+- The exact `@zenfs/core` peer dependency is now `2.5.7` (`@zenfs/dom` stays
+  `1.2.5`). ZenFS 2.4.4 fails on import in newer Node releases (verified on
+  Node 26.13.0) and in Electron's Node 24.21, which reject its `Object.assign`
+  through an ESM namespace prototype; 2.5.7 drops that assignment. Update
+  consumer peer pins together with the Artipod dependency.
+
+### Fixed
+
+- Encrypted browser storage stages new OPFS blocks before publishing them.
+  After an interrupted first write, the next mount can recover a staged
+  ciphertext block and reopen the workspace.
+
+### Removed
+
+- The VS Code extension no longer patches the copied `@zenfs/core`: the
+  compatibility fix for that statement ships upstream in 2.5.7.
+
+## [0.13.0] - 2026-10-22
+
+### Added
+
+- Native workspace checkpoints through `@artipod/core/checkpoints`, backed by
+  persisted OCI snapshots with stable pod identity, restore diffs and isolated
+  workspace forks. Native folders remain ordinary host files; this API does not
+  encrypt their working trees.
+- A standalone VS Code extension with the shared Artipod shell, workspace
+  snapshots, snapshot forks and a writable filesystem mirror. Extension versions
+  and Marketplace releases remain independent of the npm packages.
+- Public `@artipod/core/storage` sessions own protected persistence, key leases,
+  workspace migration, durability, teardown, recovery and reset outside the SPA
+  (#118). Persistent sessions require encryption by default; explicit memory and
+  plaintext modes report their actual protection. A native encrypted-directory
+  adapter shares the lifecycle through `@artipod/core/storage/node`.
+- Validate protected pod, adopted filesystem and metadata contexts before
+  initialization writes. Raw persistent manifests and browser initialization now
+  require `storagePolicy: 'plaintext'`; existing sandbox storage exports remain
+  deprecated compatibility aliases. See `docs/encryption.md` for the upgrade path.
+- Test an independently installed npm tarball in Node and Chromium, scanning raw
+  write history and final native/OPFS/IndexedDB backing for private names and data.
+
+### Changed
+
+- The exact `just-bash` peer dependency is now `3.4.2`; the ZenFS peers remain
+  `@zenfs/core@2.4.4` and `@zenfs/dom@1.2.5`. Update consumer peer pins together
+  with the Artipod dependency. Managed storage defaults to protected persistence;
+  see `docs/encryption.md` before upgrading legacy raw filesystem integrations.
+
+### Fixed
+
+- Make `apply_patch` operate on ZenFS, including file deletion and moves (#111).
+- Reject native snapshot materialization across volume boundaries before changing
+  live files, and retain directories needed by nested restore exclusions (#83).
+- Serialize workspace teardown before replacement boot, preserve the encrypted
+  registry and pod settings through interrupted replacement, and expose recovery
+  immediately after failed storage writes even while the broker lease stays valid (#83).
+- Coordinate extension shell snapshot commands with other terminals, and reject
+  malformed saved checkpoint mappings without recapturing started requests (#83).
+- Close remaining storage-boundary gaps from #119: require snapshot output stores
+  to share the protected context, enforce registered-root policies, and exclude
+  asynchronous raw storage operations from managed root replacement. Reject
+  malformed vault control records without creating an empty generation, and
+  abort garbage collection when a saved snapshot parent chain is incomplete.
+- Encrypt the browser SPA's whole persistent filesystem, including blank scratch
+  workspaces, filenames in local OCI/snapshot metadata and the UI registry (#116).
+  Migrate legacy OPFS/IndexedDB data through verified encrypted generations;
+  require a key lease and one writer, surface persistence errors, and offer
+  clearly labeled memory-only work when no broker is configured.
+- Preserve unsaved editor drafts in tab memory through lease locking, retain
+  reset ownership until deletion completes, and preserve damaged legacy workspace
+  blocks rather than migrating them as an empty tree.
+- Recover failed encrypted mounts without reloading or losing tab drafts, and
+  migrate untouched legacy IndexedDB uppers that contain only bootstrap records.
+
 ## [0.12.0] - 2026-09-14
 
 ### Added

@@ -80,6 +80,8 @@ export interface Sandbox {
   fs: import('./zenfs-adapter.js').ZenFsAdapter;
   /** The raw node-like fs backing the sandbox (same store as `fs`). */
   zfs: ZenFsLike;
+  /** Notify pod observers after a live command's filesystem changes are visible. */
+  notifyExecChanges?(): void;
   /** Retire this shell: removes its row from the process table. Idempotent. */
   dispose(): void;
   /** What this shell is a shell of, when the host said (= `namespace.identity`). */

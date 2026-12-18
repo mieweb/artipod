@@ -169,6 +169,18 @@ const out = await pod.executeCommand('grep -r TODO /context/src | wc -l');
 
 See [docs/linux.md](docs/linux.md) for the full server story (realizers, OCI-layout store, systemd).
 
+### Native Bash and Python with SRT
+
+```sh
+npm install artipod @anthropic-ai/sandbox-runtime@0.0.83
+npx artipod run --rm --runtime srt reports:latest -c 'python3 count_rows.py data.csv'
+npx artipod run -it --runtime srt reports:latest
+```
+
+SRT runs the host's programs in a confined shell on macOS or Linux. Artipod materializes the OCI layers on verified protected storage. The interactive command keeps the workspace and prints its pod ID for the next session. [Native shell setup and storage requirements](docs/srt.md)
+
+Linux Node hosts can give `createSandboxTools` a native Bash over an existing virtual pod using `createNativePodShell` from `@artipod/core/native`. [Programmatic pod execution](docs/srt.md#linux-agent-tools-over-a-virtual-pod)
+
 ### An agent working inside a pod (✅ `@artipod/core/agent`)
 
 ```ts
@@ -202,7 +214,9 @@ Single package, ESM subpath exports (browser/node split via export conditions):
 @artipod/core            ArtiPod, ArtiMount, pod manifest, pod events
 @artipod/core/tools      VS Code-schema tools + bash, OpenAI & MCP serializers
 @artipod/core/prompts    prompt templates + buildPrompt
-@artipod/core/sandbox    just-bash isolate, ZenFS adapter, storage backends
+@artipod/core/sandbox    just-bash isolate, ZenFS adapter, legacy storage aliases
+@artipod/core/storage    protected sessions, key leases, encrypted browser persistence
+@artipod/core/storage/node  native encrypted-directory backing (node-only)
 @artipod/core/agent      tool-calling loop, OpenAI-compatible + local ONNX clients
 @artipod/core/proc       /proc providers (host state as files)
 @artipod/core/host       headless UI controllers (terminal session, file buffer, tree)
@@ -210,6 +224,7 @@ Single package, ESM subpath exports (browser/node split via export conditions):
 @artipod/core/manager    pod hosting, PodStore, keyring, leases, policy
 @artipod/core/server     fetch-style hosting handlers: pod store, exec, git/OCI proxies (node-only)
 @artipod/core/oci        blob store, layer FS, snapshots, transports
+@artipod/core/checkpoints  native workspace checkpoints (node-only)
 @artipod/core/apps       browser app runtime (SPA pods, admission, service worker)
 @artipod/core/docker     hardened Docker execution (node-only)
 ```
@@ -217,11 +232,11 @@ Single package, ESM subpath exports (browser/node split via export conditions):
 ### Installing as a library
 
 ```sh
-npm install @artipod/core just-bash@3.2.0 @zenfs/core@2.4.4 @zenfs/dom@1.2.5 isomorphic-git fflate diff
+npm install @artipod/core just-bash@3.4.2 @zenfs/core@2.5.7 @zenfs/dom@1.2.5 isomorphic-git fflate diff
 ```
 
-The filesystem and shell peers are **exact pins** on purpose: `@zenfs/core` 2.4.4 and
-`just-bash` 3.2.0 are the versions the encrypted mounts, `/proc` reconcile and shell session
+The filesystem and shell peers are **exact pins** on purpose: `@zenfs/core` 2.5.7 and
+`just-bash` 3.4.2 are the versions the encrypted mounts, `/proc` reconcile and shell session
 recovery are verified against, and both projects have shipped behavior changes in patch
 releases. pnpm users with strict peers must match them exactly; a caret range will be
 restored once a compatibility test matrix exists. `dockerode` is an optional peer (node-only
@@ -241,7 +256,7 @@ Built for real disconnection profiles: a 24-hour offline clinic visit, a light-m
 
 ## Documentation
 
-See the [FAQ](docs/faq.md) for comparisons with Zarf and Skopeo, offline-readiness requirements, and OCI interoperability limits.
+See the [FAQ](docs/faq.md) for why Artipod uses OCI rather than just Git, comparisons with Zarf and Skopeo, offline-readiness requirements, and OCI interoperability limits.
 
 | Doc | Contents |
 |---|---|
