@@ -312,6 +312,22 @@ export async function mergeHeads(
     if (stamp > 0) lwwPaths.push(path);
   }
 
+  // A path won by a file drops whatever the other side put beneath it, as a
+  // file layer over a directory does in the merged view.
+  const underFile = (path: string): boolean => {
+    for (let slash = path.lastIndexOf('/'); slash > 0; slash = path.lastIndexOf('/', slash - 1)) {
+      const ancestor = winners.get(path.slice(0, slash));
+      if (ancestor && ancestor.reg?.entry.type !== 'dir') return true;
+    }
+    return false;
+  };
+  for (const path of [...winners.keys()]) {
+    if (!underFile(path)) continue;
+    winners.delete(path);
+    if (!lwwPaths.includes(path)) lwwPaths.push(path);
+  }
+  lwwPaths.sort();
+
   // A newer descendant can survive a deletion that won for its unchanged
   // parent. Retain explicit ancestor metadata from the surviving tree so the
   // view does not synthesize a more permissive directory around that child.
