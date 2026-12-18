@@ -597,6 +597,52 @@ describe('overlay recreate-over-delete (data-loss regression)', () => {
     }
   );
 
+  /** Publish /d/a.txt as a directory replacing the lower file, materialize it, and reopen the pod. */
+  async function publishReplacingDir() {
+    const pod = await openPod();
+    const shell = pod.createSandbox({ confineTo: '/project' });
+    await shell.exec('rm -f /d/a.txt');
+    await shell.exec('mkdir /d/a.txt');
+    expect((await pod.pushBasis())?.pushed).toBe(true);
+    pod.dispose();
+    await materializeRef(remote, REF, dir);
+    expect((await lstat(join(dir, 'd', 'a.txt'))).isDirectory()).toBe(true);
+
+    await resetZen();
+    const next = await openPod();
+    return { pod: next, shell: next.createSandbox({ confineTo: '/project' }) };
+  }
+
+  it('a directory deleted after it was materialized leaves the original folder, and a file can take its path', async () => {
+    const { pod, shell } = await publishReplacingDir();
+
+    expect((await shell.exec('rm -r /d/a.txt')).exitCode).toBe(0);
+    expect((await pod.pushBasis())?.pushed).toBe(true);
+    const deleted = await materializeRef(remote, REF, dir);
+    expect(deleted.warnings).toEqual([]);
+    expect(existsSync(join(dir, 'd', 'a.txt'))).toBe(false);
+
+    await shell.exec('printf three > /d/a.txt');
+    expect((await pod.pushBasis())?.pushed).toBe(true);
+    const recreated = await materializeRef(remote, REF, dir);
+    expect(recreated.warnings).toEqual([]);
+    expect(await nodeReadFile(join(dir, 'd', 'a.txt'), 'utf8')).toBe('three');
+    expect(await nodeReadFile(join(dir, 'd', 'keep.txt'), 'utf8')).toBe('keep');
+    pod.dispose();
+  });
+
+  it('a deleted directory that still holds host-only files stays in the original folder, with a warning', async () => {
+    const { pod, shell } = await publishReplacingDir();
+    await writeFile(join(dir, 'd', 'a.txt', 'local.log'), 'never published');
+
+    expect((await shell.exec('rm -r /d/a.txt')).exitCode).toBe(0);
+    expect((await pod.pushBasis())?.pushed).toBe(true);
+    const result = await materializeRef(remote, REF, dir);
+    expect(result.warnings).toEqual(['directory not empty, not deleted: /d/a.txt']);
+    expect(await nodeReadFile(join(dir, 'd', 'a.txt', 'local.log'), 'utf8')).toBe('never published');
+    pod.dispose();
+  });
+
   it('a genuine delete (not recreated) still whites the file out', async () => {
     const pod = await openPod();
     const shell = pod.createSandbox({ confineTo: '/project' });
