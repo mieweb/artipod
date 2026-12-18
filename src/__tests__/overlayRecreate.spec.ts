@@ -367,15 +367,18 @@ describe('overlay recreate-over-delete (data-loss regression)', () => {
     await cow.createFile('/a.txt', { mode: 0o100644, uid: 0, gid: 0 });
 
     const eio = () => Object.assign(new Error('EIO'), { code: 'EIO' });
-    const { stat, statSync } = cow;
-    cow.stat = (path) => (path === '/b.txt' ? Promise.reject(eio()) : stat.call(cow, path));
-    cow.statSync = (path) => {
+    // Fail the upper: CoW's own `stat` falls back to the lower on any upper error.
+    const { stat, statSync } = upper;
+    upper.stat = (path) => (path === '/b.txt' ? Promise.reject(eio()) : stat.call(upper, path));
+    upper.statSync = (path) => {
       if (path === '/b.txt') throw eio();
-      return statSync.call(cow, path);
+      return statSync.call(upper, path);
     };
 
     const mv = async () => (mode === 'async' ? cow.rename('/a.txt', '/b.txt') : cow.renameSync('/a.txt', '/b.txt'));
     await expect(mv()).rejects.toThrow(/EIO/);
+    // `existsSync` goes through `statSync`, so heal the upper before checking it.
+    Object.assign(upper, { stat, statSync });
     expect(upper.existsSync('/a.txt')).toBe(true);
     expect(upper.existsSync('/b.txt')).toBe(false);
   });

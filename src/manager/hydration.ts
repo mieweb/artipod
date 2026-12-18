@@ -203,11 +203,35 @@ export function clearWhiteoutsOnCreate(cow: CowInternals): void {
     }
     return paths;
   };
+  // CoW `stat` falls back to the lower on any upper error, which would turn
+  // an upper EIO into a lower ENOENT.
+  const targetStat = async (path: string) => {
+    try {
+      return await writable.stat(path);
+    } catch (error) {
+      absentOnly(error);
+    }
+    if (isDeleted(path)) return undefined;
+    return readable.stat(path).catch(absentOnly);
+  };
+  const targetStatSync = (path: string) => {
+    try {
+      return writable.statSync(path);
+    } catch (error) {
+      absentOnly(error);
+    }
+    if (isDeleted(path)) return undefined;
+    try {
+      return readable.statSync(path);
+    } catch (error) {
+      return absentOnly(error);
+    }
+  };
 
   cow.rename = async function (this: unknown, from: string, to: string) {
     if (from === to) return rename.call(this, from, to);
     const fromIsDir = isDir(await cow.stat(from));
-    const target = await cow.stat(to).catch(absentOnly);
+    const target = await targetStat(to);
     const targetEntries = target && isDir(target) ? await cow.readdir(to) : [];
     checkRenameTarget(from, to, fromIsDir, target, () => targetEntries);
     const source = await lowerTree(from);
@@ -240,12 +264,7 @@ export function clearWhiteoutsOnCreate(cow: CowInternals): void {
   cow.renameSync = function (this: unknown, from: string, to: string) {
     if (from === to) return renameSync.call(this, from, to);
     const fromIsDir = isDir(cow.statSync(from));
-    let target: { mode: number } | undefined;
-    try {
-      target = cow.statSync(to);
-    } catch (error) {
-      target = absentOnly(error);
-    }
+    const target = targetStatSync(to);
     checkRenameTarget(from, to, fromIsDir, target, () => cow.readdirSync(to));
     const source = lowerTreeSync(from);
     if (fromIsDir) {
