@@ -17,7 +17,7 @@
  * but node ≥18 always has CompressionStream).
  */
 
-import { readdir, readFile, lstat, mkdir, rm, writeFile, utimes, chmod, realpath } from 'node:fs/promises';
+import { readdir, readFile, lstat, mkdir, rm, rmdir, writeFile, utimes, chmod, realpath } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { sha256, type Digest } from '../oci/digest.js';
 import { gunzip, isGzip } from '../oci/gzip.js';
@@ -260,7 +260,8 @@ function safeRelPath(podPath: string): string | null {
  * (vs the parent head) are removed, file mtimes come
  * from the tar entries so the next publishDirectory reproduces identical
  * blobs (the D7 loop-prevention round trip). A host directory the head
- * replaced with a file is left in place with a warning.
+ * replaced with a file, or deleted while it still holds host files, is left
+ * in place with a warning.
  *
  * Safety invariants (test-pinned): targets must resolve under `dir` after
  * symlink resolution of `dir` itself; traversal segments are rejected;
@@ -329,6 +330,7 @@ export async function materializeRef(store: PodStore, ref: string, dir: string):
 
   // Deletions: paths present in the parent head's view but absent now.
   const parents = manifest.annotations?.[ANNOTATION_PARENTS];
+  const deletedDirs = new Set<string>();
   if (parents) {
     for (const parentDigest of JSON.parse(parents) as Digest[]) {
       let parentView: Awaited<ReturnType<typeof loadMergedView>>;
@@ -339,7 +341,11 @@ export async function materializeRef(store: PodStore, ref: string, dir: string):
         continue;
       }
       for (const [podPath, entry] of parentView.merged.entries) {
-        if (entry.type === 'dir' || merged.entries.has(podPath)) continue;
+        if (merged.entries.has(podPath)) continue;
+        if (entry.type === 'dir') {
+          deletedDirs.add(podPath);
+          continue;
+        }
         const rel = safeRelPath(podPath);
         const target = rel ? guard(rel) : null;
         if (!rel || !target) continue;
@@ -353,6 +359,23 @@ export async function materializeRef(store: PodStore, ref: string, dir: string):
           // already gone
         }
       }
+    }
+  }
+
+  // After the files, children before parents. Never recursive: a directory
+  // that still holds host files keeps them, including ignored ones.
+  for (const podPath of [...deletedDirs].sort().reverse()) {
+    const rel = safeRelPath(podPath);
+    const target = rel ? guard(rel) : null;
+    if (!rel || !target) continue;
+    const stats = await lstat(target).catch(() => null);
+    if (!stats?.isDirectory()) continue;
+    try {
+      await rmdir(target);
+      deleted += 1;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOTEMPTY') throw error;
+      warnings.push(`directory not empty, not deleted: ${podPath}`);
     }
   }
 
