@@ -383,6 +383,22 @@ describe('overlay recreate-over-delete (data-loss regression)', () => {
     expect(upper.existsSync('/b.txt')).toBe(false);
   });
 
+  it.each(['async', 'sync'] as const)('%s rename onto another hard link of the same file is a no-op', async (mode) => {
+    const lower = await resolveMountConfig({ backend: InMemory });
+    const upper = await resolveMountConfig({ backend: InMemory });
+    const cow = new CopyOnWriteFS(lower, upper);
+    clearWhiteoutsOnCreate(cow as unknown as CowInternals);
+    await cow.createFile('/a.txt', { mode: 0o100644, uid: 0, gid: 0 });
+    await cow.link('/a.txt', '/b.txt');
+
+    if (mode === 'async') await cow.rename('/a.txt', '/b.txt');
+    else cow.renameSync('/a.txt', '/b.txt');
+
+    expect(upper.existsSync('/a.txt') && upper.existsSync('/b.txt')).toBe(true);
+    expect(upper.statSync('/a.txt').ino).toBe(upper.statSync('/b.txt').ino);
+    expect((cow as unknown as CowInternals).journal.entries).toEqual([]);
+  });
+
   const dirStats = { mode: 0o40755, uid: 0, gid: 0 };
   const fileStats = { mode: 0o100644, uid: 0, gid: 0 };
 

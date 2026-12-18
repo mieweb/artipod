@@ -33,8 +33,8 @@ const decoder = new TextDecoder();
 interface CowLayer {
   exists(path: string): Promise<boolean>;
   existsSync(path: string): boolean;
-  stat(path: string): Promise<{ mode: number }>;
-  statSync(path: string): { mode: number };
+  stat(path: string): Promise<{ mode: number; ino: unknown }>;
+  statSync(path: string): { mode: number; ino: unknown };
   readdir(path: string): Promise<string[]>;
   readdirSync(path: string): string[];
   mkdir(path: string, options: object): Promise<unknown>;
@@ -227,9 +227,15 @@ export function clearWhiteoutsOnCreate(cow: CowInternals): void {
       return absentOnly(error);
     }
   };
+  // POSIX: renaming one hard link onto another of the same file changes nothing.
+  const sameUpperFile = async (from: string, to: string) =>
+    (await writable.exists(from)) && (await writable.exists(to)) && (await writable.stat(from)).ino === (await writable.stat(to)).ino;
+  const sameUpperFileSync = (from: string, to: string) =>
+    writable.existsSync(from) && writable.existsSync(to) && writable.statSync(from).ino === writable.statSync(to).ino;
 
   cow.rename = async function (this: unknown, from: string, to: string) {
     if (from === to) return rename.call(this, from, to);
+    if (await sameUpperFile(from, to)) return;
     const fromIsDir = isDir(await cow.stat(from));
     const target = await targetStat(to);
     const targetEntries = target && isDir(target) ? await cow.readdir(to) : [];
@@ -263,6 +269,7 @@ export function clearWhiteoutsOnCreate(cow: CowInternals): void {
   };
   cow.renameSync = function (this: unknown, from: string, to: string) {
     if (from === to) return renameSync.call(this, from, to);
+    if (sameUpperFileSync(from, to)) return;
     const fromIsDir = isDir(cow.statSync(from));
     const target = targetStatSync(to);
     checkRenameTarget(from, to, fromIsDir, target, () => cow.readdirSync(to));
